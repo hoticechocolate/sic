@@ -1,0 +1,117 @@
+# ============================================================
+# daily_sic_cnn .gitignore
+# 데이터셋, 모델 가중치, 계정 정보, 자동 생성 파일은 올리지 않는다.
+# 데이터 폴더는 README.md만 남겨서 폴더 구조와 설명은 유지한다.
+# ============================================================
+
+# ---------- 1. 데이터셋 (폴더 내용 전체 제외, README.md만 남김) ----------
+era5_raw/*
+!era5_raw/README.md
+
+era5_processed/*
+!era5_processed/README.md
+
+raw_sic_daily/*
+!raw_sic_daily/README.md
+
+# ---------- 2. 데이터 파일 형식 (어느 폴더에 있든 제외) ----------
+*.nc
+*.nc4
+*.grib
+*.grb
+*.grib2
+*.hdf
+*.h5
+*.hdf5
+*.zarr/
+*.zip
+*.tar
+*.tar.gz
+*.7z
+*.geojson
+*.npy
+*.npz
+*.parquet
+
+# ---------- 3. 모델 가중치 / 학습 결과 ----------
+models/trained/*
+!models/trained/README.md
+results/predictions/*
+!results/predictions/README.md
+*.pt
+*.pth
+*.ckpt
+*.keras
+*.pkl
+*.joblib
+*.onnx
+runs/
+lightning_logs/
+wandb/
+mlruns/
+
+# ---------- 4. 계정 정보 / API 키 / 인증서 (절대 올리면 안 됨) ----------
+# ERA5 (Copernicus CDS) API 키
+.cdsapirc
+cdsapirc*
+# NASA Earthdata / NSIDC 로그인
+.netrc
+_netrc
+.urs_cookies
+.dodsrc
+# 환경 변수 파일
+.env
+.env.*
+*.env
+# 각종 키 / 토큰 / 비밀번호 파일
+*.key
+*.pem
+*.p12
+*.pfx
+*.crt
+id_rsa*
+id_ed25519*
+.ssh/
+.git-credentials
+credentials*
+secrets*
+*secret*
+*token*
+*password*
+*passwd*
+config.local.*
+# 클라우드 / 노트북 서비스 인증
+.aws/
+.config/gcloud/
+*service_account*.json
+kaggle.json
+.kaggle/
+.huggingface/
+.wandb/
+.netrc*
+
+# ---------- 5. 다운로드 스크립트가 만드는 로그 ----------
+download_report.csv
+missing_dates.csv
+*.log
+
+# ---------- 6. 파이썬 / 주피터 ----------
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.venv/
+venv/
+env/
+.conda/
+
+# ---------- 7. 윈도우 / 에디터 ----------
+Thumbs.db
+desktop.ini
+*.lnk
+$RECYCLE.BIN/
+System Volume Information/
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~

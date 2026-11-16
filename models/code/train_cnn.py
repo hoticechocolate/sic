@@ -1,0 +1,311 @@
+"""
+CNN 학습 + 기준일부터 이어서 예측 (메인 README 4.3 ~ 4.6, 1단계) — 서버에서 실행
+
+기본값 = README 4.6에서 정한 CNN(3일) 설정
+    입력      직전 3일 × 하루 8장(SIC, tos, tas, rlds, rsds, uas, vas, "ERA5 있음" 표시) + "tos 있음" 1장 = 25장
+    모델      Conv 3×3 48채널 → ReLU → Dropout2d 0.1  (×3층) → Conv 1×1 → 변화량 1장
+    예측      내일 SIC = 오늘 SIC + 변화량 (B4)
+    0~1 처리  손실은 자르기 전 값으로, 다음 날 입력으로 넘길 때와 최종 예측만 clamp (B3)
+    손실      MSE, 정답 SIC가 있는 칸(바다)만 (C1, C2)
+    이어 보기 5일 (C7) — 예측한 날을 다시 넣을 때 ERA5 = 0, "ERA5 없음" (4.3)
+    학습      배치 16, Adam 0.001, val 손실이 3 epoch 안 줄면 학습률 ½, 30 epoch 끝까지 (C3 ~ C5)
+    샘플      train(1988-01-14 ~ 2015-12-31)·val(2016 ~ 2020) 기간 안의 모든 날 중
+              입력 3일 + 이어 볼 5일에 SIC·ERA5가 다 있는 날 (D1, D2, A4)
+    저장      models/trained/<이름>/ : best.pt(val 최저), last.pt(마지막), history.csv, loss.png, config.json
+    예측      val 최저 모델로 기준일(7/31) 다음 날부터 끝 날(9/30)까지 이어서 → results/predictions/<이름>_base<기준일>.npz (D4)
+
+실행 (서버):
+    cd /workspace/dlwjdwn/daily_cnn_20260901/daily_sic_cnn/models/code
+    nvidia-smi                                      # 빈 GPU 확인
+    python -u train_cnn.py --gpu 2 2>&1 | tee train_CNN3.log
+    python -u train_cnn.py --gpu 2 --predict-only   # 학습 없이 저장된 best.pt로 예측만
+
+나중에 비교할 실험 (README 4.6.5) 은 옵션만 바꿔서:
+    --days 7 --name CNN7  /  --layers 5 --channels 64  /  --batchnorm  /  --target direct  /  --loss mae  /  --rollout 10
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+
+def parse_args():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--name", default=None, help="저장 이름 (기본: CNN<days>)")
+    ap.add_argument("--gpu", default="2", help="쓸 GPU 번호 (nvidia-smi 기준, C8)")
+    ap.add_argument("--seed", type=int, default=42)                       # C9
+    ap.add_argument("--days", type=int, default=3)                        # 4.2
+    ap.add_argument("--layers", type=int, default=3)                      # B1
+    ap.add_argument("--channels", type=int, default=48)                   # B1
+    ap.add_argument("--act", choices=["relu", "leakyrelu", "gelu"], default="relu")   # B2
+    ap.add_argument("--target", choices=["delta", "direct"], default="delta")        # B4
+    ap.add_argument("--loss", choices=["mse", "mae"], default="mse")      # C1
+    ap.add_argument("--batch", type=int, default=16)                      # C3
+    ap.add_argument("--lr", type=float, default=1e-3)                     # C4
+    ap.add_argument("--epochs", type=int, default=30)                     # C5
+    ap.add_argument("--dropout", type=float, default=0.1)                 # C6
+    ap.add_argument("--batchnorm", action="store_true")                   # C6-2 (기본: 없음)
+    ap.add_argument("--rollout", type=int, default=5)                     # C7
+    ap.add_argument("--base", default="2026-07-31", help="예측 기준일")
+    ap.add_argument("--end", default="2026-09-30", help="예측 끝 날짜")
+    ap.add_argument("--predict-only", action="store_true", help="학습 없이 best.pt로 예측만")
+    return ap.parse_args()
+
+
+ARGS = parse_args()
+# GPU 고르기: torch를 불러오기 전에 정해야 함 (C8)
+os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+os.environ["CUDA_VISIBLE_DEVICES"] = ARGS.gpu
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+
+import datetime as dt  # noqa: E402
+import json  # noqa: E402
+import random  # noqa: E402
+import time  # noqa: E402
+
+import matplotlib  # noqa: E402
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+import torch.nn as nn  # noqa: E402
+
+from sic_common import EXP_DIR, NX, NY, parse_date, save_prediction  # noqa: E402
+
+CACHE_DIR = EXP_DIR / "cache"
+TRAINED_DIR = EXP_DIR / "models" / "trained"
+ERA5_VARS = ["tos", "tas", "rlds", "rsds", "uas", "vas"]
+TRAIN = (dt.date(1988, 1, 14), dt.date(2015, 12, 31))     # 5장
+VAL = (dt.date(2016, 1, 1), dt.date(2020, 12, 31))
+EPOCH0 = dt.date(1970, 1, 1)
+PER_DAY = 1 + len(ERA5_VARS) + 1                           # SIC + ERA5 6 + "ERA5 있음" = 8
+
+
+# ── 재현성 (C9) ──────────────────────────────────────────────────
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+
+
+# ── 캐시 읽기 (A1) ───────────────────────────────────────────────
+class Cache:
+    def __init__(self):
+        t0 = time.time()
+        print(f"[캐시] {CACHE_DIR} 읽는 중 (메모리에 16비트로 올림)")
+        days = np.load(CACHE_DIR / "dates.npy")
+        self.dates = [EPOCH0 + dt.timedelta(days=int(d)) for d in days]
+        self.pos = {d: k for k, d in enumerate(self.dates)}
+        self.sic = np.load(CACHE_DIR / "sic.npy")                          # (T,448,304) 0–1, NaN
+        self.era5 = np.empty((len(self.dates), len(ERA5_VARS), NY, NX), np.float16)       # (T,6,448,304)
+        for i, v in enumerate(ERA5_VARS):                                    # 복사본을 덜 만들려고 하나씩
+            self.era5[:, i] = np.load(CACHE_DIR / f"{v}.npy", mmap_mode="r")
+            np.nan_to_num(self.era5[:, i], copy=False, nan=0.0)              # ERA5 없는 날 대비 (현재 없음)
+        self.sic_ok = np.load(CACHE_DIR / "sic_available.npy")
+        self.era5_ok = np.load(CACHE_DIR / "era5_available.npy")
+        self.tos_valid = np.load(CACHE_DIR / "tos_valid.npy").astype(np.float32)          # (448,304)
+        gb = (self.sic.nbytes + self.era5.nbytes) / 1e9
+        print(f"[캐시] {len(self.dates):,}일, {gb:.1f} GB, {time.time() - t0:.0f}초")
+
+    def sample_starts(self, period, days, rollout):
+        """t = 마지막 입력 날. 입력 t-days+1 … t 와 정답 t+1 … t+rollout 이 모두 기간 안에 있고 자료가 다 있는 t."""
+        out = []
+        for k, d in enumerate(self.dates):
+            if k - days + 1 < 0 or self.dates[k - days + 1] < period[0]:
+                continue
+            if k + rollout >= len(self.dates) or self.dates[k + rollout] > period[1]:
+                continue
+            ins = range(k - days + 1, k + 1)
+            outs = range(k + 1, k + rollout + 1)
+            if all(self.sic_ok[i] and self.era5_ok[i] for i in ins) and all(self.sic_ok[j] for j in outs):
+                out.append(k)
+        return np.array(out)
+
+    def batch(self, ks, days, rollout, device):
+        """배치 k들 → 입력(B, days, 8, H, W), 바다 표시(B,H,W), 정답(B, rollout, H, W)  (GPU, float32)"""
+        ks = np.asarray(ks)
+        ins = ks[:, None] + np.arange(-days + 1, 1)[None]                 # (B, days)
+        outs = ks[:, None] + np.arange(1, rollout + 1)[None]              # (B, rollout)
+        sic_in = torch.from_numpy(self.sic[ins]).to(device).float()       # (B,days,H,W) NaN 포함
+        era = torch.from_numpy(self.era5[ins]).to(device).float()         # (B,days,6,H,W)
+        sea = torch.isfinite(sic_in[:, -1])                               # 마지막 입력 날 SIC가 있는 칸
+        sic_in = torch.nan_to_num(sic_in, nan=0.0)                         # A4: 빈칸 0
+        flag = torch.ones_like(sic_in[:, :, None])                        # "ERA5 있음" = 1
+        x = torch.cat([sic_in[:, :, None], era, flag], dim=2)             # (B,days,8,H,W)
+        y = torch.from_numpy(self.sic[outs]).to(device).float()            # (B,rollout,H,W) NaN = 손실 제외
+        return x, sea, y
+
+
+# ── 모델 (B1, B2, C6, C6-2) ─────────────────────────────────────
+class SimpleCNN(nn.Module):
+    def __init__(self, in_ch, ch, layers, act, dropout, batchnorm):
+        super().__init__()
+        acts = dict(relu=nn.ReLU, leakyrelu=lambda: nn.LeakyReLU(0.01), gelu=nn.GELU)
+        blocks, c = [], in_ch
+        for _ in range(layers):
+            blocks.append(nn.Conv2d(c, ch, 3, padding=1))
+            if batchnorm:
+                blocks.append(nn.BatchNorm2d(ch))
+            blocks.append(acts[act]())
+            if dropout > 0:
+                blocks.append(nn.Dropout2d(dropout))
+            c = ch
+        blocks.append(nn.Conv2d(ch, 1, 1))
+        self.net = nn.Sequential(*blocks)
+
+    def forward(self, x):
+        return self.net(x)[:, 0]
+
+
+def step_input(window, tos_valid):
+    """window: 길이 days의 (B,8,H,W) 목록 → (B, days*8+1, H, W)"""
+    B = window[0].shape[0]
+    return torch.cat(window + [tos_valid.expand(B, 1, -1, -1)], dim=1)
+
+
+def rollout(model, x, sea, steps, tos_valid, target):
+    """입력 x(B,days,8,H,W)에서 steps일 이어서 예측. 자르기 전 예측 목록(손실용) 반환 (B3, 4.3)."""
+    window = [x[:, i] for i in range(x.shape[1])]
+    raws = []
+    for _ in range(steps):
+        today = window[-1][:, 0]                                          # 오늘 SIC (빈칸 0)
+        out = model(step_input(window, tos_valid))
+        raw = today + out if target == "delta" else out                   # B4
+        raws.append(raw)
+        nxt = torch.clamp(raw, 0.0, 1.0) * sea                            # 다음 날로: 0~1, 빈칸 자리는 0
+        era0 = torch.zeros_like(window[-1][:, 1:1 + len(ERA5_VARS)])      # ERA5 = 0
+        flag0 = torch.zeros_like(nxt[:, None])                            # "ERA5 없음"
+        window = window[1:] + [torch.cat([nxt[:, None], era0, flag0], dim=1)]
+    return raws
+
+
+def masked_loss(raws, y, kind):
+    """이어 본 날들의 평균. 정답이 NaN인 칸(육지 등)은 뺌 (C2)."""
+    total = 0.0
+    for i, raw in enumerate(raws):
+        t = y[:, i]
+        m = torch.isfinite(t)
+        d = raw[m] - t[m]
+        total = total + ((d ** 2).mean() if kind == "mse" else d.abs().mean())
+    return total / len(raws)
+
+
+def run_epoch(model, cache, ks, args, device, tos_valid, opt=None):
+    train = opt is not None
+    model.train(train)
+    if train:
+        ks = np.random.permutation(ks)                                    # 날짜 섞기 (C3)
+    losses, n = 0.0, 0
+    with torch.set_grad_enabled(train):
+        for i in range(0, len(ks), args.batch):
+            kb = ks[i:i + args.batch]
+            x, sea, y = cache.batch(kb, args.days, args.rollout, device)
+            loss = masked_loss(rollout(model, x, sea, args.rollout, tos_valid, args.target), y, args.loss)
+            if train:
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                opt.step()
+            losses += float(loss) * len(kb)
+            n += len(kb)
+    return losses / n
+
+
+# ── 기준일부터 이어서 예측 (6.2) ─────────────────────────────────
+@torch.no_grad()
+def forecast(model, cache, args, device, tos_valid):
+    base, end = parse_date(args.base), parse_date(args.end)
+    k = cache.pos[base]
+    ins = range(k - args.days + 1, k + 1)
+    bad = [cache.dates[i].isoformat() for i in ins if not (cache.sic_ok[i] and cache.era5_ok[i])]
+    if bad:
+        raise SystemExit(f"[중단] 기준일 입력 날짜에 자료가 없음: {bad}")
+    model.eval()
+    sic_in = torch.from_numpy(cache.sic[list(ins)]).to(device).float()[None]
+    era = torch.from_numpy(cache.era5[list(ins)]).to(device).float()[None]
+    sea = torch.isfinite(sic_in[:, -1])
+    sic_in = torch.nan_to_num(sic_in, nan=0.0)
+    x = torch.cat([sic_in[:, :, None], era, torch.ones_like(sic_in[:, :, None])], dim=2)
+    steps = (end - base).days
+    raws = rollout(model, x, sea, steps, tos_valid, args.target)
+    preds = torch.stack([torch.clamp(r, 0, 1) for r in raws], 1)[0]        # 최종 예측: 0~1 (B3)
+    preds = torch.where(sea[0][None], preds, torch.full_like(preds, float("nan")))   # 빈칸 자리는 NaN
+    dates = [base + dt.timedelta(days=i + 1) for i in range(steps)]
+    p = save_prediction(args.name, base, dates, preds.cpu().numpy())
+    print(f"[예측] {dates[0]} ~ {dates[-1]} ({steps}일) 저장: {p}")
+
+
+def plot_history(hist, out):
+    ep = [h["epoch"] for h in hist]
+    fig, ax = plt.subplots(figsize=(7, 4))
+    ax.plot(ep, [h["train_loss"] for h in hist], label="train")
+    ax.plot(ep, [h["val_loss"] for h in hist], label="val")
+    best = min(hist, key=lambda h: h["val_loss"])
+    ax.axvline(best["epoch"], color="gray", ls="--", lw=1, label=f"val best (epoch {best['epoch']})")
+    ax.set_xlabel("epoch"); ax.set_ylabel("loss"); ax.set_yscale("log"); ax.grid(alpha=0.3); ax.legend()
+    fig.tight_layout(); fig.savefig(out, dpi=120); plt.close(fig)
+
+
+def main():
+    args = ARGS
+    args.name = args.name or f"CNN{args.days}"
+    set_seed(args.seed)
+    if not torch.cuda.is_available():
+        raise SystemExit("[중단] GPU를 찾지 못함 (--gpu 번호 확인)")
+    device = torch.device("cuda:0")                                       # CUDA_VISIBLE_DEVICES로 고른 GPU
+    print(f"GPU {args.gpu}: {torch.cuda.get_device_name(0)}  |  설정: {vars(args)}")
+
+    out_dir = TRAINED_DIR / args.name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cache = Cache()
+    tos_valid = torch.from_numpy(cache.tos_valid).to(device)[None, None]  # (1,1,H,W)
+    in_ch = args.days * PER_DAY + 1
+    model = SimpleCNN(in_ch, args.channels, args.layers, args.act, args.dropout, args.batchnorm).to(device)
+    n_par = sum(p.numel() for p in model.parameters())
+    print(f"[모델] 입력 {in_ch}장, 은닉 {args.layers}층 × {args.channels}, 파라미터 {n_par:,}개")
+
+    if not args.predict_only:
+        tr = cache.sample_starts(TRAIN, args.days, args.rollout)
+        va = cache.sample_starts(VAL, args.days, args.rollout)
+        print(f"[샘플] train {len(tr):,}개, val {len(va):,}개 (입력 {args.days}일 + 이어 보기 {args.rollout}일)")
+        with open(out_dir / "config.json", "w", encoding="utf-8") as f:
+            json.dump(dict(vars(args), in_channels=in_ch, params=n_par, train_samples=len(tr),
+                           val_samples=len(va), started=dt.datetime.now().isoformat(timespec="seconds")),
+                      f, ensure_ascii=False, indent=2)
+        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+        sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="min", factor=0.5, patience=3)   # C4
+        hist, best, rising = [], float("inf"), 0
+        for ep in range(1, args.epochs + 1):
+            t0 = time.time()
+            trl = run_epoch(model, cache, tr, args, device, tos_valid, opt)
+            val = run_epoch(model, cache, va, args, device, tos_valid)
+            lr = opt.param_groups[0]["lr"]
+            sched.step(val)
+            rising = rising + 1 if hist and val > hist[-1]["val_loss"] else 0
+            hist.append(dict(epoch=ep, train_loss=trl, val_loss=val, lr=lr, sec=round(time.time() - t0, 1)))
+            mark = ""
+            if val < best:
+                best = val
+                torch.save(model.state_dict(), out_dir / "best.pt")
+                mark = "  ← val 최저, best.pt 저장"
+            print(f"epoch {ep:2d}/{args.epochs} | train {trl:.6f} | val {val:.6f} | lr {lr:.2e} | {hist[-1]['sec']:.0f}초{mark}")
+            if rising >= 5:
+                print(f"  [경고] val 손실이 {rising}번 연속 올랐음 → 과적합 의심 (README 4.5)")
+            torch.save(model.state_dict(), out_dir / "last.pt")
+            with open(out_dir / "history.csv", "w", encoding="utf-8") as f:
+                f.write("epoch,train_loss,val_loss,lr,sec\n")
+                for h in hist:
+                    f.write(f"{h['epoch']},{h['train_loss']},{h['val_loss']},{h['lr']},{h['sec']}\n")
+            plot_history(hist, out_dir / "loss.png")
+        print(f"[학습 끝] val 최저 {best:.6f} (epoch {min(hist, key=lambda h: h['val_loss'])['epoch']})")
+
+    model.load_state_dict(torch.load(out_dir / "best.pt", map_location=device))
+    forecast(model, cache, args, device, tos_valid)
+    print("다음: python -u evaluate_predictions.py --no-show  → 곡선에 이 모델이 추가됨")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

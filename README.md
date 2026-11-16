@@ -73,7 +73,8 @@
        │  │  ├─ sic_common.py                   공통: 경로, SIC 읽기, 평가 영역, 항적 칸, 예측 파일 형식
        │  │  ├─ metrics.py                      날짜별 지표 (6.3)
        │  │  ├─ run_baselines.py                PER·CLIM 예측 만들기 (4.2 순서 0)
-       │  │  └─ evaluate_predictions.py         모든 예측 평가 → 지표 CSV + 곡선 그림 (6.2, 6.3)
+       │  │  ├─ evaluate_predictions.py         모든 예측 평가 → 지표 CSV + 곡선 그림 (6.2, 6.3)
+       │  │  └─ train_cnn.py                    CNN 학습 + 기준일부터 이어서 예측 (4.6)
        │  └─ trained\                          학습된 모델 (마지막 epoch + val 최저) + loss 기록
        └─ results\
           ├─ predictions\                      예측 결과
@@ -368,9 +369,9 @@
 | `cache_info.json` | | 만든 날, 빠진 날짜, 확인 결과 |
 
 - 구현하면서 정한 것 (사용자 확인 필요, 2026-11-16)
-  - ERA5 정규화는 **변수마다 숫자 하나**(전체 칸·train 날짜의 평균·표준편차). 칸마다 따로 하지 않음
+  - ERA5 정규화는 **변수마다 숫자 하나**(전체 칸·train 날짜의 평균·표준편차). 칸마다 따로 하지 않음 — 사용자 확정 2026-11-16
   - `tos_valid`는 **모든 날짜에 값이 있는 칸만 1** — 사용자 확정 2026-11-16 (아래 실행 결과 참고)
-  - SIC는 결측을 NaN으로 남겨 저장하고, 0 채우기·손실 마스크는 학습 코드에서 만든다 (같은 캐시로 다른 처리도 시험 가능)
+  - SIC는 결측을 NaN으로 남겨 저장하고, 0 채우기·손실 마스크는 학습 코드에서 만든다 (같은 캐시로 다른 처리도 시험 가능) — 사용자 확정 2026-11-16
 - 실행: 서버에서 `cd .../daily_sic_cnn/preprocess` → `python -u build_cache.py 2>&1 | tee build_cache.log`
   (한 번, 변수마다 메모리 약 8 GB. `-u`가 없으면 `tee`로 넘길 때 진행 상황이 한참 안 보임)
 - 끝나면 화면에 원본과 비교한 결과가 나옴: SIC 최대 차이 0.0005 이하, ERA5 되돌린 값 차이가 작으면 정상
@@ -420,6 +421,20 @@
 | C7 | 학습 때 이어 보는 날 수 **5일** 고정, 나중에 10일과 비교 | 오차가 쌓이는 걸 배우면서 학습 시간은 약 5배로 감당 가능. 길이를 점점 늘리면 손실이 갑자기 뛰어 C4의 학습률 절반이 잘못 작동할 수 있어 고정. 예측한 날은 ERA5 = 0 + "없음" 표시 (4.3) |
 | C8 | GPU **2번** 기본, 실행할 때 `--gpu`로 바꿈 | 2026-11-14 확인: RTX 6000 Ada 48 GB × 4장, 따로 배정된 번호 없음(4장 모두 보임), 다른 사용자와 같이 씀 — 0번은 거의 꽉 참, 2번이 비어 있었음. 돌리기 전에 `nvidia-smi`로 확인 |
 | C9 | 랜덤 시드 **42** 고정, 실행할 때 바꿀 수 있게 | 같은 설정이면 같은 결과 → 모델 차이가 구조 덕분인지 운 덕분인지 구분. 시드를 바꿔 흔들림 크기도 볼 수 있음 |
+
+| D1 | 학습 샘플: train 기간의 **모든 날**(계절 구분 없음) 중, 입력 3일 + 이어 볼 5일이 모두 기간 안이고 자료가 다 있는 날 | 사용자 결정 2026-11-16 (추천안) |
+| D2 | val 손실: val 기간(2016–2020)의 모든 날에서 학습과 똑같이 5일 이어서 | 학습 손실과 같은 기준으로 비교 |
+| D3 | 기록: epoch마다 train·val 손실, 학습률, 걸린 시간 → `history.csv` + 손실 곡선 `loss.png` | 4.5 과적합 디버그 |
+| D4 | 기준일 예측에 쓰는 모델: **val 손실이 가장 낮았던 epoch** (`best.pt`), 마지막 epoch(`last.pt`)도 저장 | 4.5 저장 모델 |
+
+코드: `models/code/train_cnn.py` (2026-11-16 작성, 위 설정이 기본값. 비교 실험은 옵션으로: `--days 7`, `--layers 5 --channels 64`, `--batchnorm`, `--target direct`, `--loss mae`, `--rollout 10`)
+
+    cd /workspace/dlwjdwn/daily_cnn_20260901/daily_sic_cnn/models/code
+    nvidia-smi                                           # 빈 GPU 확인
+    python -u train_cnn.py --gpu 2 2>&1 | tee train_CNN3.log
+    python -u evaluate_predictions.py --no-show          # PER·CLIM 곡선에 CNN3 추가
+
+결과: `models/trained/CNN3/` (best.pt, last.pt, history.csv, loss.png, config.json), `results/predictions/CNN3_base20260731.npz`
 
 #### 4.6.4 CNN(3일) 한 번의 예측 흐름
 
@@ -528,8 +543,10 @@ target 날짜 기준, **멘토님 자료의 분할**을 따른다 (사용자 결
 
 - [x] 학습 때 이어 보는 날 수 → 5일 (2026-11-14, 4.6 C7)
 - [x] 부트캠프 서버: GPU 종류·메모리, 데이터 옮기는 방법 → 1.7 (2026-11-14 ~ 16)
-  - [ ] 서버 파이썬에 PyTorch(GPU 인식)·netCDF4가 있는지 확인 (`python -c "import torch, netCDF4; print(torch.cuda.is_available())"`)
-- [ ] 서버에서 `preprocess/build_cache.py` 실행 → 캐시 만들기 (4.6.1)
+  - [x] 서버 파이썬: `/opt/conda/bin/python` 3.11, PyTorch 2.15 (CUDA 13.2, GPU 4장 인식), netCDF4는 `pip install netCDF4`로 설치, 한글 글꼴은 `apt-get install -y fonts-nanum` (2026-11-16, 컨테이너 재시작 시 다시 설치 필요할 수 있음)
+- [x] 서버에서 `preprocess/build_cache.py` 실행 → 캐시 만들기 (2026-11-16, 4.6.1 실행 결과)
+- [x] 0단계 실행 (PER·CLIM + 평가) → `results/0단계_결과보고서.md` (2026-11-16)
+- [ ] CNN(3일) 학습·예측 (`train_cnn.py`) → 평가
 - [x] 0단계 코드(PER·CLIM·평가)를 `models\code\`에 넣음 (2026-11-16) — 실제 자료로 실행은 아직
 - [x] 서버 SIC 1993-01-01 빠진 것 다시 올림 (2026-11-16, 14,148개 확인)
 - [ ] 서버의 `daily_sic_cnn_upload/` 정리 여부

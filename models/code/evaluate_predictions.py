@@ -32,7 +32,15 @@ from metrics import daily_metrics, skill
 from sic_common import (BASE_DATE, COMP_DIR, ENTRY_DATE, PRED_DIR, TRANSIT, has_sic,
                         load_eval_region, load_prediction, load_sic, parse_date, track_cells)
 
-plt.rcParams["font.family"] = "Malgun Gothic"
+# 한글 글꼴: 있는 것을 순서대로 찾아 씀 (노트북 = 맑은 고딕, 서버 = 나눔고딕, 2026-11-16)
+from matplotlib import font_manager
+_have = {f.name for f in font_manager.fontManager.ttflist}
+_kor = next((n for n in ["Malgun Gothic", "NanumGothic", "NanumBarunGothic", "AppleGothic",
+                         "Noto Sans CJK KR", "Noto Sans KR"] if n in _have), None)
+if _kor:
+    plt.rcParams["font.family"] = _kor
+else:
+    print("[알림] 한글 글꼴이 없어 그림의 한글이 깨질 수 있음 (서버: apt-get install -y fonts-nanum 후 ~/.cache/matplotlib 삭제)")
 plt.rcParams["axes.unicode_minus"] = False
 
 REFS = ["PER", "CLIM"]

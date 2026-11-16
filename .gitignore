@@ -14,6 +14,9 @@ era5_processed/*
 raw_sic_daily/*
 !raw_sic_daily/README.md
 
+# 학습용 캐시 (preprocess/build_cache.py가 만듦, README 4.6.1) — .npy와 .json 모두
+cache/
+
 # ---------- 2. 데이터 파일 형식 (어느 폴더에 있든 제외) ----------
 *.nc
 *.nc4

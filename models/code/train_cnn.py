@@ -22,6 +22,11 @@ CNN 학습 + 기준일부터 이어서 예측 (메인 README 4.3 ~ 4.6, 1단계)
 
 나중에 비교할 실험 (README 4.6.5) 은 옵션만 바꿔서:
     --days 7 --name CNN7  /  --layers 5 --channels 64  /  --batchnorm  /  --target direct  /  --loss mae  /  --rollout 10
+
+날짜(계절) 입력 C (사용자 결정 2026-11-19): --doy
+    예측할 날(내일)의 "1년 중 며칠째"를 sin·cos 지도 2장으로 입력에 추가 (25 → 27장)
+    이어서 예측할 때도 실제 날짜를 계속 넣음 (ERA5처럼 0으로 비우지 않음)
+    python -u train_cnn.py --gpu 2 --rollout 10 --doy --name CNN3_r10_doy
 """
 from __future__ import annotations
 
@@ -47,6 +52,7 @@ def parse_args():
     ap.add_argument("--dropout", type=float, default=0.1)                 # C6
     ap.add_argument("--batchnorm", action="store_true")                   # C6-2 (기본: 없음)
     ap.add_argument("--rollout", type=int, default=5)                     # C7
+    ap.add_argument("--doy", action="store_true", help="예측할 날의 날짜(sin·cos 2장) 입력 추가 (C)")
     ap.add_argument("--base", default="2026-07-31", help="예측 기준일")
     ap.add_argument("--end", default="2026-09-30", help="예측 끝 날짜")
     ap.add_argument("--predict-only", action="store_true", help="학습 없이 best.pt로 예측만")
@@ -92,6 +98,13 @@ def set_seed(seed):
     torch.backends.cudnn.benchmark = False
 
 
+# ── 날짜(계절) 특징 (C) ──────────────────────────────────────────
+def doy_features(dates):
+    """날짜 목록 → (N,2) [sin, cos] of 2π × (1년 중 며칠째 − 1) / 365.25"""
+    a = np.array([2 * np.pi * (d.timetuple().tm_yday - 1) / 365.25 for d in dates], np.float32)
+    return np.stack([np.sin(a), np.cos(a)], axis=1)
+
+
 # ── 캐시 읽기 (A1) ───────────────────────────────────────────────
 class Cache:
     def __init__(self):
@@ -108,6 +121,7 @@ class Cache:
         self.sic_ok = np.load(CACHE_DIR / "sic_available.npy")
         self.era5_ok = np.load(CACHE_DIR / "era5_available.npy")
         self.tos_valid = np.load(CACHE_DIR / "tos_valid.npy").astype(np.float32)          # (448,304)
+        self.doy = doy_features(self.dates)                                  # (T,2) sin·cos (C)
         gb = (self.sic.nbytes + self.era5.nbytes) / 1e9
         print(f"[캐시] {len(self.dates):,}일, {gb:.1f} GB, {time.time() - t0:.0f}초")
 
@@ -161,19 +175,24 @@ class SimpleCNN(nn.Module):
         return self.net(x)[:, 0]
 
 
-def step_input(window, tos_valid):
-    """window: 길이 days의 (B,8,H,W) 목록 → (B, days*8+1, H, W)"""
+def step_input(window, tos_valid, doy=None):
+    """window: 길이 days의 (B,8,H,W) 목록 → (B, days*8+1 [+2], H, W). doy: (B,2) 예측할 날의 sin·cos (C)"""
     B = window[0].shape[0]
-    return torch.cat(window + [tos_valid.expand(B, 1, -1, -1)], dim=1)
+    parts = window + [tos_valid.expand(B, 1, -1, -1)]
+    if doy is not None:
+        H, W = window[0].shape[-2:]
+        parts.append(doy[:, :, None, None].expand(B, 2, H, W))
+    return torch.cat(parts, dim=1)
 
 
-def rollout(model, x, sea, steps, tos_valid, target):
-    """입력 x(B,days,8,H,W)에서 steps일 이어서 예측. 자르기 전 예측 목록(손실용) 반환 (B3, 4.3)."""
+def rollout(model, x, sea, steps, tos_valid, target, doy=None):
+    """입력 x(B,days,8,H,W)에서 steps일 이어서 예측. 자르기 전 예측 목록(손실용) 반환 (B3, 4.3).
+    doy: (B, steps, 2) 각 단계에서 예측할 날의 sin·cos, 없으면 None (C)"""
     window = [x[:, i] for i in range(x.shape[1])]
     raws = []
-    for _ in range(steps):
+    for i in range(steps):
         today = window[-1][:, 0]                                          # 오늘 SIC (빈칸 0)
-        out = model(step_input(window, tos_valid))
+        out = model(step_input(window, tos_valid, None if doy is None else doy[:, i]))
         raw = today + out if target == "delta" else out                   # B4
         raws.append(raw)
         nxt = torch.clamp(raw, 0.0, 1.0) * sea                            # 다음 날로: 0~1, 빈칸 자리는 0
@@ -204,12 +223,16 @@ def run_epoch(model, cache, ks, args, device, tos_valid, opt=None):
         for i in range(0, len(ks), args.batch):
             kb = ks[i:i + args.batch]
             x, sea, y = cache.batch(kb, args.days, args.rollout, device)
-            loss = masked_loss(rollout(model, x, sea, args.rollout, tos_valid, args.target), y, args.loss)
+            doy = None
+            if args.doy:                                                   # 예측할 날 t+1 … t+rollout 의 날짜 (C)
+                outs = np.asarray(kb)[:, None] + np.arange(1, args.rollout + 1)[None]
+                doy = torch.from_numpy(cache.doy[outs]).to(device)
+            loss = masked_loss(rollout(model, x, sea, args.rollout, tos_valid, args.target, doy), y, args.loss)
             if train:
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 opt.step()
-            losses += float(loss) * len(kb)
+            losses += float(loss.detach()) * len(kb)
             n += len(kb)
     return losses / n
 
@@ -230,7 +253,11 @@ def forecast(model, cache, args, device, tos_valid):
     sic_in = torch.nan_to_num(sic_in, nan=0.0)
     x = torch.cat([sic_in[:, :, None], era, torch.ones_like(sic_in[:, :, None])], dim=2)
     steps = (end - base).days
-    raws = rollout(model, x, sea, steps, tos_valid, args.target)
+    doy = None
+    if args.doy:                                                           # 미래 날짜도 정확히 앎 (C)
+        fut = [base + dt.timedelta(days=i + 1) for i in range(steps)]
+        doy = torch.from_numpy(doy_features(fut)).to(device)[None]
+    raws = rollout(model, x, sea, steps, tos_valid, args.target, doy)
     preds = torch.stack([torch.clamp(r, 0, 1) for r in raws], 1)[0]        # 최종 예측: 0~1 (B3)
     preds = torch.where(sea[0][None], preds, torch.full_like(preds, float("nan")))   # 빈칸 자리는 NaN
     dates = [base + dt.timedelta(days=i + 1) for i in range(steps)]
@@ -262,7 +289,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     cache = Cache()
     tos_valid = torch.from_numpy(cache.tos_valid).to(device)[None, None]  # (1,1,H,W)
-    in_ch = args.days * PER_DAY + 1
+    in_ch = args.days * PER_DAY + 1 + (2 if args.doy else 0)
     model = SimpleCNN(in_ch, args.channels, args.layers, args.act, args.dropout, args.batchnorm).to(device)
     n_par = sum(p.numel() for p in model.parameters())
     print(f"[모델] 입력 {in_ch}장, 은닉 {args.layers}층 × {args.channels}, 파라미터 {n_par:,}개")

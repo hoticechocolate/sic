@@ -27,6 +27,11 @@ CNN 학습 + 기준일부터 이어서 예측 (메인 README 4.3 ~ 4.6, 1단계)
     예측할 날(내일)의 "1년 중 며칠째"를 sin·cos 지도 2장으로 입력에 추가 (25 → 27장)
     이어서 예측할 때도 실제 날짜를 계속 넣음 (ERA5처럼 0으로 비우지 않음)
     python -u train_cnn.py --gpu 2 --rollout 10 --doy --name CNN3_r10_doy
+
+ERA5 평년값 D (사용자 결정 2026-11-20): --era5-clim
+    예측한 날을 다시 넣을 때 ERA5 = 0 대신 그 날짜의 평년값 (cache/era5_clim.npy, 먼저 preprocess/build_era5_clim.py)
+    학습 때 이어 보는 구간도 똑같이 평년값. "ERA5 있음" 표시는 그대로 0 (= 실제 날씨 아님)
+    python -u train_cnn.py --gpu 2 --rollout 10 --doy --era5-clim --name CNN3_r10_doy_clim
 """
 from __future__ import annotations
 
@@ -53,6 +58,7 @@ def parse_args():
     ap.add_argument("--batchnorm", action="store_true")                   # C6-2 (기본: 없음)
     ap.add_argument("--rollout", type=int, default=5)                     # C7
     ap.add_argument("--doy", action="store_true", help="예측할 날의 날짜(sin·cos 2장) 입력 추가 (C)")
+    ap.add_argument("--era5-clim", action="store_true", help="예측한 날의 ERA5 = 0 대신 평년값 (D)")
     ap.add_argument("--base", default="2026-07-31", help="예측 기준일")
     ap.add_argument("--end", default="2026-09-30", help="예측 끝 날짜")
     ap.add_argument("--predict-only", action="store_true", help="학습 없이 best.pt로 예측만")
@@ -105,9 +111,14 @@ def doy_features(dates):
     return np.stack([np.sin(a), np.cos(a)], axis=1)
 
 
+def clim_slot(d):
+    """월·일 → 0~365 (윤년 달력, 2/29 = 59). build_era5_clim.py의 slot과 같아야 함 (D)"""
+    return (dt.date(2000, d.month, d.day) - dt.date(2000, 1, 1)).days
+
+
 # ── 캐시 읽기 (A1) ───────────────────────────────────────────────
 class Cache:
-    def __init__(self):
+    def __init__(self, era5_clim=False):
         t0 = time.time()
         print(f"[캐시] {CACHE_DIR} 읽는 중 (메모리에 16비트로 올림)")
         days = np.load(CACHE_DIR / "dates.npy")
@@ -122,6 +133,14 @@ class Cache:
         self.era5_ok = np.load(CACHE_DIR / "era5_available.npy")
         self.tos_valid = np.load(CACHE_DIR / "tos_valid.npy").astype(np.float32)          # (448,304)
         self.doy = doy_features(self.dates)                                  # (T,2) sin·cos (C)
+        self.slot = np.array([clim_slot(d) for d in self.dates])             # (T,) 평년값 자리 (D)
+        self.clim = None
+        if era5_clim:
+            p = CACHE_DIR / "era5_clim.npy"
+            if not p.exists():
+                raise SystemExit(f"[중단] {p} 없음 → 먼저 preprocess/build_era5_clim.py")
+            self.clim = np.load(p)                                           # (366,6,448,304) 16비트
+            print(f"[캐시] ERA5 평년값 {self.clim.shape} 읽음 (D)")
         gb = (self.sic.nbytes + self.era5.nbytes) / 1e9
         print(f"[캐시] {len(self.dates):,}일, {gb:.1f} GB, {time.time() - t0:.0f}초")
 
@@ -185,9 +204,10 @@ def step_input(window, tos_valid, doy=None):
     return torch.cat(parts, dim=1)
 
 
-def rollout(model, x, sea, steps, tos_valid, target, doy=None):
+def rollout(model, x, sea, steps, tos_valid, target, doy=None, clim=None):
     """입력 x(B,days,8,H,W)에서 steps일 이어서 예측. 자르기 전 예측 목록(손실용) 반환 (B3, 4.3).
-    doy: (B, steps, 2) 각 단계에서 예측할 날의 sin·cos, 없으면 None (C)"""
+    doy: (B, steps, 2) 각 단계에서 예측할 날의 sin·cos, 없으면 None (C)
+    clim: (평년값 GPU 텐서 (366,6,H,W), 자리 (B, steps)) 각 단계에서 예측한 날의 평년값, 없으면 ERA5 = 0 (D)"""
     window = [x[:, i] for i in range(x.shape[1])]
     raws = []
     for i in range(steps):
@@ -196,7 +216,10 @@ def rollout(model, x, sea, steps, tos_valid, target, doy=None):
         raw = today + out if target == "delta" else out                   # B4
         raws.append(raw)
         nxt = torch.clamp(raw, 0.0, 1.0) * sea                            # 다음 날로: 0~1, 빈칸 자리는 0
-        era0 = torch.zeros_like(window[-1][:, 1:1 + len(ERA5_VARS)])      # ERA5 = 0
+        if clim is None:
+            era0 = torch.zeros_like(window[-1][:, 1:1 + len(ERA5_VARS)])  # ERA5 = 0
+        else:
+            era0 = clim[0][clim[1][:, i]].float()                         # 예측한 날의 평년값 (D)
         flag0 = torch.zeros_like(nxt[:, None])                            # "ERA5 없음"
         window = window[1:] + [torch.cat([nxt[:, None], era0, flag0], dim=1)]
     return raws
@@ -213,7 +236,7 @@ def masked_loss(raws, y, kind):
     return total / len(raws)
 
 
-def run_epoch(model, cache, ks, args, device, tos_valid, opt=None):
+def run_epoch(model, cache, ks, args, device, tos_valid, opt=None, clim_t=None):
     train = opt is not None
     model.train(train)
     if train:
@@ -223,11 +246,10 @@ def run_epoch(model, cache, ks, args, device, tos_valid, opt=None):
         for i in range(0, len(ks), args.batch):
             kb = ks[i:i + args.batch]
             x, sea, y = cache.batch(kb, args.days, args.rollout, device)
-            doy = None
-            if args.doy:                                                   # 예측할 날 t+1 … t+rollout 의 날짜 (C)
-                outs = np.asarray(kb)[:, None] + np.arange(1, args.rollout + 1)[None]
-                doy = torch.from_numpy(cache.doy[outs]).to(device)
-            loss = masked_loss(rollout(model, x, sea, args.rollout, tos_valid, args.target, doy), y, args.loss)
+            outs = np.asarray(kb)[:, None] + np.arange(1, args.rollout + 1)[None]   # 예측할 날 t+1 … t+rollout
+            doy = torch.from_numpy(cache.doy[outs]).to(device) if args.doy else None          # (C)
+            clim = (clim_t, torch.from_numpy(cache.slot[outs]).to(device)) if clim_t is not None else None   # (D)
+            loss = masked_loss(rollout(model, x, sea, args.rollout, tos_valid, args.target, doy, clim), y, args.loss)
             if train:
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
@@ -239,7 +261,7 @@ def run_epoch(model, cache, ks, args, device, tos_valid, opt=None):
 
 # ── 기준일부터 이어서 예측 (6.2) ─────────────────────────────────
 @torch.no_grad()
-def forecast(model, cache, args, device, tos_valid):
+def forecast(model, cache, args, device, tos_valid, clim_t=None):
     base, end = parse_date(args.base), parse_date(args.end)
     k = cache.pos[base]
     ins = range(k - args.days + 1, k + 1)
@@ -253,11 +275,12 @@ def forecast(model, cache, args, device, tos_valid):
     sic_in = torch.nan_to_num(sic_in, nan=0.0)
     x = torch.cat([sic_in[:, :, None], era, torch.ones_like(sic_in[:, :, None])], dim=2)
     steps = (end - base).days
-    doy = None
-    if args.doy:                                                           # 미래 날짜도 정확히 앎 (C)
-        fut = [base + dt.timedelta(days=i + 1) for i in range(steps)]
-        doy = torch.from_numpy(doy_features(fut)).to(device)[None]
-    raws = rollout(model, x, sea, steps, tos_valid, args.target, doy)
+    fut = [base + dt.timedelta(days=i + 1) for i in range(steps)]
+    doy = torch.from_numpy(doy_features(fut)).to(device)[None] if args.doy else None    # 미래 날짜도 정확히 앎 (C)
+    clim = None
+    if clim_t is not None:                                                 # 예측한 날마다 그 날짜의 평년값 (D)
+        clim = (clim_t, torch.tensor([[clim_slot(d) for d in fut]], device=device))
+    raws = rollout(model, x, sea, steps, tos_valid, args.target, doy, clim)
     preds = torch.stack([torch.clamp(r, 0, 1) for r in raws], 1)[0]        # 최종 예측: 0~1 (B3)
     preds = torch.where(sea[0][None], preds, torch.full_like(preds, float("nan")))   # 빈칸 자리는 NaN
     dates = [base + dt.timedelta(days=i + 1) for i in range(steps)]
@@ -287,8 +310,9 @@ def main():
 
     out_dir = TRAINED_DIR / args.name
     out_dir.mkdir(parents=True, exist_ok=True)
-    cache = Cache()
+    cache = Cache(args.era5_clim)
     tos_valid = torch.from_numpy(cache.tos_valid).to(device)[None, None]  # (1,1,H,W)
+    clim_t = torch.from_numpy(cache.clim).to(device) if cache.clim is not None else None   # GPU에 16비트, 약 0.6 GB (D)
     in_ch = args.days * PER_DAY + 1 + (2 if args.doy else 0)
     model = SimpleCNN(in_ch, args.channels, args.layers, args.act, args.dropout, args.batchnorm).to(device)
     n_par = sum(p.numel() for p in model.parameters())
@@ -307,8 +331,8 @@ def main():
         hist, best, rising = [], float("inf"), 0
         for ep in range(1, args.epochs + 1):
             t0 = time.time()
-            trl = run_epoch(model, cache, tr, args, device, tos_valid, opt)
-            val = run_epoch(model, cache, va, args, device, tos_valid)
+            trl = run_epoch(model, cache, tr, args, device, tos_valid, opt, clim_t)
+            val = run_epoch(model, cache, va, args, device, tos_valid, None, clim_t)
             lr = opt.param_groups[0]["lr"]
             sched.step(val)
             rising = rising + 1 if hist and val > hist[-1]["val_loss"] else 0
@@ -330,7 +354,7 @@ def main():
         print(f"[학습 끝] val 최저 {best:.6f} (epoch {min(hist, key=lambda h: h['val_loss'])['epoch']})")
 
     model.load_state_dict(torch.load(out_dir / "best.pt", map_location=device))
-    forecast(model, cache, args, device, tos_valid)
+    forecast(model, cache, args, device, tos_valid, clim_t)
     print("다음: python -u evaluate_predictions.py --no-show  → 곡선에 이 모델이 추가됨")
 
 

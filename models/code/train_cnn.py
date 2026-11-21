@@ -32,6 +32,11 @@ ERA5 평년값 D (사용자 결정 2026-11-20): --era5-clim
     예측한 날을 다시 넣을 때 ERA5 = 0 대신 그 날짜의 평년값 (cache/era5_clim.npy, 먼저 preprocess/build_era5_clim.py)
     학습 때 이어 보는 구간도 똑같이 평년값. "ERA5 있음" 표시는 그대로 0 (= 실제 날씨 아님)
     python -u train_cnn.py --gpu 2 --rollout 10 --doy --era5-clim --name CNN3_r10_doy_clim
+
+61일 val 오차 (사용자 결정 2026-11-21, README 4.5)
+    epoch마다 val 해 2016–2020 각 7/31에서 61일 이어서 예측 → 평가 영역의 MAE·IIEE를 61일·5개 해 평균
+    history.csv에 val61_mae_pct, val61_iiee_km2 추가, 해별 값은 val61_years.csv, 그림 val61.png
+    61일 MAE 최저 모델은 best61.pt로 따로 저장 (기록용). 예측에는 지금처럼 best.pt(10일 val 손실 최저)를 씀
 """
 from __future__ import annotations
 
@@ -83,7 +88,8 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 import torch.nn as nn  # noqa: E402
 
-from sic_common import EXP_DIR, NX, NY, parse_date, save_prediction  # noqa: E402
+from metrics import daily_metrics  # noqa: E402
+from sic_common import EXP_DIR, NX, NY, load_eval_region, parse_date, save_prediction  # noqa: E402
 
 CACHE_DIR = EXP_DIR / "cache"
 TRAINED_DIR = EXP_DIR / "models" / "trained"
@@ -91,6 +97,8 @@ ERA5_VARS = ["tos", "tas", "rlds", "rsds", "uas", "vas"]
 TRAIN = (dt.date(1988, 1, 14), dt.date(2015, 12, 31))     # 5장
 VAL = (dt.date(2016, 1, 1), dt.date(2020, 12, 31))
 EPOCH0 = dt.date(1970, 1, 1)
+VAL61_YEARS = [2016, 2017, 2018, 2019, 2020]               # 61일 val 오차: 각 해 7/31 시작 (사용자 결정 2026-11-21)
+VAL61_STEPS = 61                                           # 8/1 ~ 9/30
 PER_DAY = 1 + len(ERA5_VARS) + 1                           # SIC + ERA5 6 + "ERA5 있음" = 8
 
 
@@ -261,8 +269,8 @@ def run_epoch(model, cache, ks, args, device, tos_valid, opt=None, clim_t=None):
 
 # ── 기준일부터 이어서 예측 (6.2) ─────────────────────────────────
 @torch.no_grad()
-def forecast(model, cache, args, device, tos_valid, clim_t=None):
-    base, end = parse_date(args.base), parse_date(args.end)
+def predict_from(model, cache, args, device, tos_valid, base, steps, clim_t=None):
+    """기준일 base까지 실제 관측을 넣고 steps일 이어서 예측 → (steps, H, W) numpy, 0~1, 빈칸 NaN"""
     k = cache.pos[base]
     ins = range(k - args.days + 1, k + 1)
     bad = [cache.dates[i].isoformat() for i in ins if not (cache.sic_ok[i] and cache.era5_ok[i])]
@@ -274,7 +282,6 @@ def forecast(model, cache, args, device, tos_valid, clim_t=None):
     sea = torch.isfinite(sic_in[:, -1])
     sic_in = torch.nan_to_num(sic_in, nan=0.0)
     x = torch.cat([sic_in[:, :, None], era, torch.ones_like(sic_in[:, :, None])], dim=2)
-    steps = (end - base).days
     fut = [base + dt.timedelta(days=i + 1) for i in range(steps)]
     doy = torch.from_numpy(doy_features(fut)).to(device)[None] if args.doy else None    # 미래 날짜도 정확히 앎 (C)
     clim = None
@@ -283,9 +290,48 @@ def forecast(model, cache, args, device, tos_valid, clim_t=None):
     raws = rollout(model, x, sea, steps, tos_valid, args.target, doy, clim)
     preds = torch.stack([torch.clamp(r, 0, 1) for r in raws], 1)[0]        # 최종 예측: 0~1 (B3)
     preds = torch.where(sea[0][None], preds, torch.full_like(preds, float("nan")))   # 빈칸 자리는 NaN
+    return preds.cpu().numpy()
+
+
+def forecast(model, cache, args, device, tos_valid, clim_t=None):
+    base, end = parse_date(args.base), parse_date(args.end)
+    steps = (end - base).days
+    preds = predict_from(model, cache, args, device, tos_valid, base, steps, clim_t)
     dates = [base + dt.timedelta(days=i + 1) for i in range(steps)]
-    p = save_prediction(args.name, base, dates, preds.cpu().numpy())
+    p = save_prediction(args.name, base, dates, preds)
     print(f"[예측] {dates[0]} ~ {dates[-1]} ({steps}일) 저장: {p}")
+
+
+def val61(model, cache, args, device, tos_valid, region, clim_t=None):
+    """61일 val 오차: 해마다 7/31에서 61일 예측 → 평가 영역 MAE(%p)·IIEE(km²)의 61일 평균 (실제 SIC 없는 날은 뺌)"""
+    per_year = {}
+    for y in VAL61_YEARS:
+        base = dt.date(y, 7, 31)
+        preds = predict_from(model, cache, args, device, tos_valid, base, VAL61_STEPS, clim_t)
+        maes, iiees = [], []
+        for i in range(VAL61_STEPS):
+            k = cache.pos[base + dt.timedelta(days=i + 1)]
+            if not cache.sic_ok[k]:
+                continue
+            m = daily_metrics(preds[i], cache.sic[k].astype(np.float32), region)
+            maes.append(m["mae_pct"]); iiees.append(m["iiee_km2"])
+        per_year[y] = (float(np.mean(maes)), float(np.mean(iiees)))
+    mae = float(np.mean([v[0] for v in per_year.values()]))
+    iiee = float(np.mean([v[1] for v in per_year.values()]))
+    return mae, iiee, per_year
+
+
+def plot_val61(hist, out):
+    ep = [h["epoch"] for h in hist]
+    fig, axs = plt.subplots(1, 3, figsize=(15, 4))
+    for ax, key, title in [(axs[0], "val_loss", "val loss (10-day rollout)"),
+                           (axs[1], "val61_mae_pct", "61-day val MAE (%p)"),
+                           (axs[2], "val61_iiee_km2", "61-day val IIEE (km2)")]:
+        ax.plot(ep, [h[key] for h in hist], marker="o", ms=3)
+        b = min(hist, key=lambda h: h[key])
+        ax.axvline(b["epoch"], color="gray", ls="--", lw=1, label=f"min (epoch {b['epoch']})")
+        ax.set_title(title); ax.set_xlabel("epoch"); ax.grid(alpha=0.3); ax.legend()
+    fig.tight_layout(); fig.savefig(out, dpi=120); plt.close(fig)
 
 
 def plot_history(hist, out):
@@ -319,6 +365,7 @@ def main():
     print(f"[모델] 입력 {in_ch}장, 은닉 {args.layers}층 × {args.channels}, 파라미터 {n_par:,}개")
 
     if not args.predict_only:
+        region = load_eval_region()                                       # 61일 val 오차용 평가 영역 (6.1)
         tr = cache.sample_starts(TRAIN, args.days, args.rollout)
         va = cache.sample_starts(VAL, args.days, args.rollout)
         print(f"[샘플] train {len(tr):,}개, val {len(va):,}개 (입력 {args.days}일 + 이어 보기 {args.rollout}일)")
@@ -328,7 +375,8 @@ def main():
                       f, ensure_ascii=False, indent=2)
         opt = torch.optim.Adam(model.parameters(), lr=args.lr)
         sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="min", factor=0.5, patience=3)   # C4
-        hist, best, rising = [], float("inf"), 0
+        hist, best, rising, best61 = [], float("inf"), 0, float("inf")
+        years_rows = []
         for ep in range(1, args.epochs + 1):
             t0 = time.time()
             trl = run_epoch(model, cache, tr, args, device, tos_valid, opt, clim_t)
@@ -336,22 +384,38 @@ def main():
             lr = opt.param_groups[0]["lr"]
             sched.step(val)
             rising = rising + 1 if hist and val > hist[-1]["val_loss"] else 0
-            hist.append(dict(epoch=ep, train_loss=trl, val_loss=val, lr=lr, sec=round(time.time() - t0, 1)))
+            v61_mae, v61_iiee, v61_years = val61(model, cache, args, device, tos_valid, region, clim_t)
+            years_rows += [(ep, y, a, b) for y, (a, b) in v61_years.items()]
+            hist.append(dict(epoch=ep, train_loss=trl, val_loss=val, val61_mae_pct=v61_mae,
+                             val61_iiee_km2=v61_iiee, lr=lr, sec=round(time.time() - t0, 1)))
             mark = ""
             if val < best:
                 best = val
                 torch.save(model.state_dict(), out_dir / "best.pt")
                 mark = "  ← val 최저, best.pt 저장"
-            print(f"epoch {ep:2d}/{args.epochs} | train {trl:.6f} | val {val:.6f} | lr {lr:.2e} | {hist[-1]['sec']:.0f}초{mark}")
+            if v61_mae < best61:
+                best61 = v61_mae
+                torch.save(model.state_dict(), out_dir / "best61.pt")
+                mark += "  ← 61일 MAE 최저, best61.pt 저장"
+            print(f"epoch {ep:2d}/{args.epochs} | train {trl:.6f} | val {val:.6f} | "
+                  f"61일 MAE {v61_mae:.2f}%p IIEE {v61_iiee / 1e6:.3f}백만km² | lr {lr:.2e} | {hist[-1]['sec']:.0f}초{mark}")
             if rising >= 5:
                 print(f"  [경고] val 손실이 {rising}번 연속 올랐음 → 과적합 의심 (README 4.5)")
             torch.save(model.state_dict(), out_dir / "last.pt")
             with open(out_dir / "history.csv", "w", encoding="utf-8") as f:
-                f.write("epoch,train_loss,val_loss,lr,sec\n")
+                f.write("epoch,train_loss,val_loss,val61_mae_pct,val61_iiee_km2,lr,sec\n")
                 for h in hist:
-                    f.write(f"{h['epoch']},{h['train_loss']},{h['val_loss']},{h['lr']},{h['sec']}\n")
+                    f.write(f"{h['epoch']},{h['train_loss']},{h['val_loss']},{h['val61_mae_pct']},"
+                            f"{h['val61_iiee_km2']},{h['lr']},{h['sec']}\n")
+            with open(out_dir / "val61_years.csv", "w", encoding="utf-8") as f:
+                f.write("epoch,year,mae_pct,iiee_km2\n")
+                for r in years_rows:
+                    f.write(",".join(str(v) for v in r) + "\n")
             plot_history(hist, out_dir / "loss.png")
-        print(f"[학습 끝] val 최저 {best:.6f} (epoch {min(hist, key=lambda h: h['val_loss'])['epoch']})")
+            plot_val61(hist, out_dir / "val61.png")
+        b61 = min(hist, key=lambda h: h["val61_mae_pct"])
+        print(f"[학습 끝] val 최저 {best:.6f} (epoch {min(hist, key=lambda h: h['val_loss'])['epoch']})"
+              f" | 61일 MAE 최저 {b61['val61_mae_pct']:.2f}%p (epoch {b61['epoch']})")
 
     model.load_state_dict(torch.load(out_dir / "best.pt", map_location=device))
     forecast(model, cache, args, device, tos_valid, clim_t)

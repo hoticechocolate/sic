@@ -44,6 +44,11 @@ U-Net (2단계, 사용자 결정 2026-11-21): --arch unet
     줄이기: 최댓값 풀링 2×2 / 키우기: 양선형 보간 2배 → Conv 3×3 → ReLU, 줄이기 전 지도를 옆에 이어 붙임
     출력: Conv 1×1 → 변화량 1장 (C와 같음). --layers, --channels는 쓰지 않음
     python -u train_cnn.py --gpu 2 --rollout 10 --doy --arch unet --unet-ch 16 --name UNet3_r10_doy
+
+메모리 아끼기 (사용자 결정 2026-11-21): --checkpoint
+    학습할 때 이어 보는 날마다 모델 안의 중간 결과를 버렸다가, 기울기를 구할 때 그날 계산을 다시 함
+    (torch.utils.checkpoint, Dropout 무작위 상태도 그대로 다시 씀) → 결과는 같고 메모리는 크게 줄고 약 30 % 느려짐
+    U-Net이 GPU 메모리가 모자라서 추가 (2026-11-21)
 """
 from __future__ import annotations
 
@@ -74,6 +79,7 @@ def parse_args():
     ap.add_argument("--rollout", type=int, default=5)                     # C7
     ap.add_argument("--doy", action="store_true", help="예측할 날의 날짜(sin·cos 2장) 입력 추가 (C)")
     ap.add_argument("--era5-clim", action="store_true", help="예측한 날의 ERA5 = 0 대신 평년값 (D)")
+    ap.add_argument("--checkpoint", action="store_true", help="메모리 아끼기: 학습 때 날마다 중간 결과를 다시 계산")
     ap.add_argument("--base", default="2026-07-31", help="예측 기준일")
     ap.add_argument("--end", default="2026-09-30", help="예측 끝 날짜")
     ap.add_argument("--predict-only", action="store_true", help="학습 없이 best.pt로 예측만")
@@ -97,6 +103,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 import torch.nn as nn  # noqa: E402
+from torch.utils.checkpoint import checkpoint  # noqa: E402
 
 from metrics import daily_metrics  # noqa: E402
 from sic_common import EXP_DIR, NX, NY, load_eval_region, parse_date, save_prediction  # noqa: E402
@@ -265,15 +272,20 @@ def step_input(window, tos_valid, doy=None):
     return torch.cat(parts, dim=1)
 
 
-def rollout(model, x, sea, steps, tos_valid, target, doy=None, clim=None):
+def rollout(model, x, sea, steps, tos_valid, target, doy=None, clim=None, ckpt=False):
     """입력 x(B,days,8,H,W)에서 steps일 이어서 예측. 자르기 전 예측 목록(손실용) 반환 (B3, 4.3).
     doy: (B, steps, 2) 각 단계에서 예측할 날의 sin·cos, 없으면 None (C)
-    clim: (평년값 GPU 텐서 (366,6,H,W), 자리 (B, steps)) 각 단계에서 예측한 날의 평년값, 없으면 ERA5 = 0 (D)"""
+    clim: (평년값 GPU 텐서 (366,6,H,W), 자리 (B, steps)) 각 단계에서 예측한 날의 평년값, 없으면 ERA5 = 0 (D)
+    ckpt: True면 날마다 모델 안의 중간 결과를 버리고 기울기 구할 때 다시 계산 (메모리 아끼기, 결과 같음)"""
     window = [x[:, i] for i in range(x.shape[1])]
     raws = []
     for i in range(steps):
         today = window[-1][:, 0]                                          # 오늘 SIC (빈칸 0)
-        out = model(step_input(window, tos_valid, None if doy is None else doy[:, i]))
+        inp = step_input(window, tos_valid, None if doy is None else doy[:, i])
+        if ckpt and torch.is_grad_enabled():
+            out = checkpoint(model, inp, use_reentrant=False)              # preserve_rng_state 기본 True → Dropout 같게
+        else:
+            out = model(inp)
         raw = today + out if target == "delta" else out                   # B4
         raws.append(raw)
         nxt = torch.clamp(raw, 0.0, 1.0) * sea                            # 다음 날로: 0~1, 빈칸 자리는 0
@@ -310,7 +322,8 @@ def run_epoch(model, cache, ks, args, device, tos_valid, opt=None, clim_t=None):
             outs = np.asarray(kb)[:, None] + np.arange(1, args.rollout + 1)[None]   # 예측할 날 t+1 … t+rollout
             doy = torch.from_numpy(cache.doy[outs]).to(device) if args.doy else None          # (C)
             clim = (clim_t, torch.from_numpy(cache.slot[outs]).to(device)) if clim_t is not None else None   # (D)
-            loss = masked_loss(rollout(model, x, sea, args.rollout, tos_valid, args.target, doy, clim), y, args.loss)
+            loss = masked_loss(rollout(model, x, sea, args.rollout, tos_valid, args.target, doy, clim,
+                                       ckpt=args.checkpoint and train), y, args.loss)
             if train:
                 opt.zero_grad(set_to_none=True)
                 loss.backward()

@@ -37,6 +37,13 @@ ERA5 평년값 D (사용자 결정 2026-11-20): --era5-clim
     epoch마다 val 해 2016–2020 각 7/31에서 61일 이어서 예측 → 평가 영역의 MAE·IIEE를 61일·5개 해 평균
     history.csv에 val61_mae_pct, val61_iiee_km2 추가, 해별 값은 val61_years.csv, 그림 val61.png
     61일 MAE 최저 모델은 best61.pt로 따로 저장 (기록용). 예측에는 지금처럼 best.pt(10일 val 손실 최저)를 씀
+
+U-Net (2단계, 사용자 결정 2026-11-21): --arch unet
+    C 설정 그대로, 모델 구조만 U-Net. 4단계(해상도 4개 = 3번 줄임), 시작 채널 --unet-ch (단계마다 2배)
+    단계마다 [Conv 3×3 → ReLU → Dropout2d] × 2, 배치 정규화 없음 (C와 같음)
+    줄이기: 최댓값 풀링 2×2 / 키우기: 양선형 보간 2배 → Conv 3×3 → ReLU, 줄이기 전 지도를 옆에 이어 붙임
+    출력: Conv 1×1 → 변화량 1장 (C와 같음). --layers, --channels는 쓰지 않음
+    python -u train_cnn.py --gpu 2 --rollout 10 --doy --arch unet --unet-ch 16 --name UNet3_r10_doy
 """
 from __future__ import annotations
 
@@ -51,6 +58,9 @@ def parse_args():
     ap.add_argument("--gpu", default="2", help="쓸 GPU 번호 (nvidia-smi 기준, C8)")
     ap.add_argument("--seed", type=int, default=42)                       # C9
     ap.add_argument("--days", type=int, default=3)                        # 4.2
+    ap.add_argument("--arch", choices=["cnn", "unet"], default="cnn", help="모델 구조 (unet: 2단계)")
+    ap.add_argument("--unet-ch", type=int, default=16, help="U-Net 시작 채널 (단계마다 2배)")
+    ap.add_argument("--unet-levels", type=int, default=4, help="U-Net 단계 수 (해상도 개수)")
     ap.add_argument("--layers", type=int, default=3)                      # B1
     ap.add_argument("--channels", type=int, default=48)                   # B1
     ap.add_argument("--act", choices=["relu", "leakyrelu", "gelu"], default="relu")   # B2
@@ -200,6 +210,49 @@ class SimpleCNN(nn.Module):
 
     def forward(self, x):
         return self.net(x)[:, 0]
+
+
+class UNet(nn.Module):
+    """U-Net (2단계). 단계마다 [Conv3×3 → 활성화 → Dropout2d] × 2, 배치 정규화 없음.
+    줄이기: MaxPool 2×2, 키우기: 양선형 보간 2배 → Conv3×3 → 활성화, 같은 단계의 줄이기 전 지도와 이어 붙임."""
+    def __init__(self, in_ch, base, levels, act, dropout):
+        super().__init__()
+        acts = dict(relu=nn.ReLU, leakyrelu=lambda: nn.LeakyReLU(0.01), gelu=nn.GELU)
+
+        def block(i, o):
+            mods = [nn.Conv2d(i, o, 3, padding=1), acts[act]()]
+            if dropout > 0:
+                mods.append(nn.Dropout2d(dropout))
+            mods += [nn.Conv2d(o, o, 3, padding=1), acts[act]()]
+            if dropout > 0:
+                mods.append(nn.Dropout2d(dropout))
+            return nn.Sequential(*mods)
+
+        ch = [base * 2 ** i for i in range(levels)]                     # 예: 16, 32, 64, 128
+        self.enc = nn.ModuleList()
+        c = in_ch
+        for o in ch:
+            self.enc.append(block(c, o))
+            c = o
+        self.pool = nn.MaxPool2d(2)
+        self.up = nn.ModuleList()
+        self.dec = nn.ModuleList()
+        for i in range(levels - 1, 0, -1):
+            self.up.append(nn.Sequential(nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False),
+                                         nn.Conv2d(ch[i], ch[i - 1], 3, padding=1), acts[act]()))
+            self.dec.append(block(2 * ch[i - 1], ch[i - 1]))
+        self.out = nn.Conv2d(ch[0], 1, 1)
+
+    def forward(self, x):
+        skips = []
+        for i, enc in enumerate(self.enc):
+            x = enc(x)
+            if i < len(self.enc) - 1:
+                skips.append(x)
+                x = self.pool(x)
+        for up, dec in zip(self.up, self.dec):
+            x = dec(torch.cat([up(x), skips.pop()], dim=1))
+        return self.out(x)[:, 0]
 
 
 def step_input(window, tos_valid, doy=None):
@@ -360,9 +413,17 @@ def main():
     tos_valid = torch.from_numpy(cache.tos_valid).to(device)[None, None]  # (1,1,H,W)
     clim_t = torch.from_numpy(cache.clim).to(device) if cache.clim is not None else None   # GPU에 16비트, 약 0.6 GB (D)
     in_ch = args.days * PER_DAY + 1 + (2 if args.doy else 0)
-    model = SimpleCNN(in_ch, args.channels, args.layers, args.act, args.dropout, args.batchnorm).to(device)
+    if args.arch == "unet":
+        div = 2 ** (args.unet_levels - 1)
+        if NY % div or NX % div:
+            raise SystemExit(f"[중단] 격자 {NY}×{NX}가 {div}로 나누어지지 않음 (--unet-levels 확인)")
+        model = UNet(in_ch, args.unet_ch, args.unet_levels, args.act, args.dropout).to(device)
+        desc = f"U-Net {args.unet_levels}단계, 채널 {[args.unet_ch * 2 ** i for i in range(args.unet_levels)]}"
+    else:
+        model = SimpleCNN(in_ch, args.channels, args.layers, args.act, args.dropout, args.batchnorm).to(device)
+        desc = f"은닉 {args.layers}층 × {args.channels}"
     n_par = sum(p.numel() for p in model.parameters())
-    print(f"[모델] 입력 {in_ch}장, 은닉 {args.layers}층 × {args.channels}, 파라미터 {n_par:,}개")
+    print(f"[모델] 입력 {in_ch}장, {desc}, 파라미터 {n_par:,}개")
 
     if not args.predict_only:
         region = load_eval_region()                                       # 61일 val 오차용 평가 영역 (6.1)

@@ -49,10 +49,16 @@ U-Net (2단계, 사용자 결정 2026-11-21): --arch unet
     학습할 때 이어 보는 날마다 모델 안의 중간 결과를 버렸다가, 기울기를 구할 때 그날 계산을 다시 함
     (torch.utils.checkpoint, Dropout 무작위 상태도 그대로 다시 씀) → 결과는 같고 메모리는 크게 줄고 약 30 % 느려짐
     U-Net이 GPU 메모리가 모자라서 추가 (2026-11-21)
+
+배치 정규화 (U-Net 과적합 줄이기, 사용자 결정 2026-11-23): --arch unet --batchnorm
+    U-Net 블록: [Conv 3×3 → 배치 정규화 → ReLU → Dropout2d] × 2, 키우기: 보간 → Conv 3×3 → 배치 정규화 → ReLU
+    --checkpoint와 같이 쓸 때, 다시 계산하는 동안에는 배치 정규화의 이동 평균을 고치지 않음 (두 번 고쳐지는 것 막기)
+    python -u train_cnn.py --gpu 2 --rollout 10 --doy --arch unet --unet-ch 16 --batchnorm --checkpoint --name UNet3_r10_doy_bn
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import sys
 
@@ -103,6 +109,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 import torch.nn as nn  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
 from torch.utils.checkpoint import checkpoint  # noqa: E402
 
 from metrics import daily_metrics  # noqa: E402
@@ -199,6 +206,32 @@ class Cache:
 
 
 # ── 모델 (B1, B2, C6, C6-2) ─────────────────────────────────────
+# ── 배치 정규화 + 메모리 아끼기 (2026-11-23) ──────────────────────
+# checkpoint는 기울기를 구할 때 앞 계산을 한 번 더 함 → 그때 배치 정규화의 이동 평균(예측 때 쓰는 값)이
+# 한 번 더 고쳐지는 것을 막음. 정규화 결과(배치 평균·분산 사용)는 처음 계산과 같음.
+_RECOMPUTE = [False]
+
+
+@contextlib.contextmanager
+def _recompute_ctx():
+    _RECOMPUTE[0] = True
+    try:
+        yield
+    finally:
+        _RECOMPUTE[0] = False
+
+
+def _ckpt_context():
+    return contextlib.nullcontext(), _recompute_ctx()                    # (처음 계산, 다시 계산)
+
+
+class BN2d(nn.BatchNorm2d):
+    def forward(self, x):
+        if self.training and _RECOMPUTE[0]:
+            return F.batch_norm(x, None, None, self.weight, self.bias, True, 0.0, self.eps)
+        return super().forward(x)
+
+
 class SimpleCNN(nn.Module):
     def __init__(self, in_ch, ch, layers, act, dropout, batchnorm):
         super().__init__()
@@ -207,7 +240,7 @@ class SimpleCNN(nn.Module):
         for _ in range(layers):
             blocks.append(nn.Conv2d(c, ch, 3, padding=1))
             if batchnorm:
-                blocks.append(nn.BatchNorm2d(ch))
+                blocks.append(BN2d(ch))
             blocks.append(acts[act]())
             if dropout > 0:
                 blocks.append(nn.Dropout2d(dropout))
@@ -220,17 +253,20 @@ class SimpleCNN(nn.Module):
 
 
 class UNet(nn.Module):
-    """U-Net (2단계). 단계마다 [Conv3×3 → 활성화 → Dropout2d] × 2, 배치 정규화 없음.
-    줄이기: MaxPool 2×2, 키우기: 양선형 보간 2배 → Conv3×3 → 활성화, 같은 단계의 줄이기 전 지도와 이어 붙임."""
-    def __init__(self, in_ch, base, levels, act, dropout):
+    """U-Net (2단계). 단계마다 [Conv3×3 → (배치 정규화) → 활성화 → Dropout2d] × 2.
+    줄이기: MaxPool 2×2, 키우기: 양선형 보간 2배 → Conv3×3 → (배치 정규화) → 활성화, 같은 단계의 줄이기 전 지도와 이어 붙임."""
+    def __init__(self, in_ch, base, levels, act, dropout, batchnorm=False):
         super().__init__()
         acts = dict(relu=nn.ReLU, leakyrelu=lambda: nn.LeakyReLU(0.01), gelu=nn.GELU)
 
+        def conv(i, o):                                                   # Conv3×3 → (배치 정규화) → 활성화
+            return [nn.Conv2d(i, o, 3, padding=1)] + ([BN2d(o)] if batchnorm else []) + [acts[act]()]
+
         def block(i, o):
-            mods = [nn.Conv2d(i, o, 3, padding=1), acts[act]()]
+            mods = conv(i, o)
             if dropout > 0:
                 mods.append(nn.Dropout2d(dropout))
-            mods += [nn.Conv2d(o, o, 3, padding=1), acts[act]()]
+            mods += conv(o, o)
             if dropout > 0:
                 mods.append(nn.Dropout2d(dropout))
             return nn.Sequential(*mods)
@@ -246,7 +282,7 @@ class UNet(nn.Module):
         self.dec = nn.ModuleList()
         for i in range(levels - 1, 0, -1):
             self.up.append(nn.Sequential(nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False),
-                                         nn.Conv2d(ch[i], ch[i - 1], 3, padding=1), acts[act]()))
+                                         *conv(ch[i], ch[i - 1])))
             self.dec.append(block(2 * ch[i - 1], ch[i - 1]))
         self.out = nn.Conv2d(ch[0], 1, 1)
 
@@ -283,7 +319,8 @@ def rollout(model, x, sea, steps, tos_valid, target, doy=None, clim=None, ckpt=F
         today = window[-1][:, 0]                                          # 오늘 SIC (빈칸 0)
         inp = step_input(window, tos_valid, None if doy is None else doy[:, i])
         if ckpt and torch.is_grad_enabled():
-            out = checkpoint(model, inp, use_reentrant=False)              # preserve_rng_state 기본 True → Dropout 같게
+            out = checkpoint(model, inp, use_reentrant=False,              # preserve_rng_state 기본 True → Dropout 같게
+                             context_fn=_ckpt_context)                       # 다시 계산할 때 배치 정규화 이동 평균 고치지 않음
         else:
             out = model(inp)
         raw = today + out if target == "delta" else out                   # B4
@@ -430,8 +467,9 @@ def main():
         div = 2 ** (args.unet_levels - 1)
         if NY % div or NX % div:
             raise SystemExit(f"[중단] 격자 {NY}×{NX}가 {div}로 나누어지지 않음 (--unet-levels 확인)")
-        model = UNet(in_ch, args.unet_ch, args.unet_levels, args.act, args.dropout).to(device)
-        desc = f"U-Net {args.unet_levels}단계, 채널 {[args.unet_ch * 2 ** i for i in range(args.unet_levels)]}"
+        model = UNet(in_ch, args.unet_ch, args.unet_levels, args.act, args.dropout, args.batchnorm).to(device)
+        desc = (f"U-Net {args.unet_levels}단계, 채널 {[args.unet_ch * 2 ** i for i in range(args.unet_levels)]}"
+                + (", 배치 정규화" if args.batchnorm else ""))
     else:
         model = SimpleCNN(in_ch, args.channels, args.layers, args.act, args.dropout, args.batchnorm).to(device)
         desc = f"은닉 {args.layers}층 × {args.channels}"

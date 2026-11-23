@@ -209,6 +209,9 @@ class Cache:
 # ── 배치 정규화 + 메모리 아끼기 (2026-11-23) ──────────────────────
 # checkpoint는 기울기를 구할 때 앞 계산을 한 번 더 함 → 그때 배치 정규화의 이동 평균(예측 때 쓰는 값)이
 # 한 번 더 고쳐지는 것을 막음. 정규화 결과(배치 평균·분산 사용)는 처음 계산과 같음.
+# 다시 계산할 때도 처음과 똑같은 함수(이동 평균 자리 포함)를 부르고 momentum만 0으로 줌
+# → 이동 평균 = (1 − 0) × 이동 평균 + 0 × 배치 값 = 그대로 (2026-11-23 고침: None을 넘기면
+#   checkpoint가 "저장한 값 개수가 다름" 에러를 냄)
 _RECOMPUTE = [False]
 
 
@@ -228,7 +231,8 @@ def _ckpt_context():
 class BN2d(nn.BatchNorm2d):
     def forward(self, x):
         if self.training and _RECOMPUTE[0]:
-            return F.batch_norm(x, None, None, self.weight, self.bias, True, 0.0, self.eps)
+            return F.batch_norm(x, self.running_mean, self.running_var, self.weight, self.bias,
+                                True, 0.0, self.eps)                        # momentum 0 → 이동 평균 그대로
         return super().forward(x)
 
 

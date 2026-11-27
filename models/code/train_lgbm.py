@@ -33,6 +33,12 @@ LightGBM 설정 (사용자 결정 ⑤)
     ../trained/<이름>/model.txt, config.json, importance.csv, importance.png, val61.json, history.csv(나무 수별 val 손실)
     ../../results/predictions/<이름>_base<기준일>.npz  (evaluate_predictions.py가 바로 읽음)
 
+입력 날 수 바꾸기 (사용자 결정 2026-11-27): --days 7
+    특징 수 = 날 수 × 8 + 7 (3일 31개, 7일 63개)
+    ERA5 지우기 비율도 날 수에 맞춤: m = 0 … 날 수−1 은 각 1/61, m = 날 수(모두 지움)는 (61 − 날 수)/61
+    예측만 할 때(--predict-only)도 학습 때와 같은 --days를 줘야 함 (config.json과 다르면 멈춤)
+    python -u train_lgbm.py --days 7 --name LGBM7
+
 실행 (서버, 먼저 pip install lightgbm)
     cd /workspace/dlwjdwn/daily_cnn_20260901/daily_sic_cnn/models/code
     nohup python -u train_lgbm.py --name LGBM3 > train_LGBM3.log 2>&1 &
@@ -54,26 +60,11 @@ import numpy as np  # noqa: E402
 from metrics import daily_metrics  # noqa: E402
 from sic_common import EXP_DIR, MASK_DIR, NX, NY, load_eval_region, parse_date, save_prediction  # noqa: E402
 
-CACHE_DIR = EXP_DIR / "cache"
-TRAINED_DIR = EXP_DIR / "models" / "trained"
-ERA5_VARS = ["tos", "tas", "rlds", "rsds", "uas", "vas"]
-TRAIN = (dt.date(1988, 1, 14), dt.date(2015, 12, 31))     # 5장 (train_cnn.py와 같음)
-VAL = (dt.date(2016, 1, 1), dt.date(2020, 12, 31))
-EPOCH0 = dt.date(1970, 1, 1)
-DAYS = 3                                                   # 입력 날 수 (C와 같음)
-VAL61_YEARS = [2016, 2017, 2018, 2019, 2020]
-VAL61_STEPS = 61
-MASK_P = np.array([1, 1, 1, 58], float) / 61               # 최근 m일 ERA5 지우기 m = 0, 1, 2, 3 (③)
-
-FEATURES = ([f"sic_d{d}" for d in range(DAYS)]
-            + [f"{v}_d{d}" for d in range(DAYS) for v in ERA5_VARS]
-            + [f"era5flag_d{d}" for d in range(DAYS)]
-            + ["tos_valid", "doy_sin", "doy_cos", "nb3", "nb9", "row", "col"])   # d0 = 가장 오래된 날, d2 = 오늘
-
 
 def get_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", default="LGBM3")
+    ap.add_argument("--days", type=int, default=3, help="입력 날 수 (3: C와 같음, 7: LightGBM 7일)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--cells-per-day", type=int, default=2000, help="train 하루에 뽑는 칸 수 (④)")
     ap.add_argument("--val-cells-per-day", type=int, default=500, help="val 하루에 뽑는 칸 수")
@@ -86,6 +77,25 @@ def get_args():
     ap.add_argument("--end", default="2026-09-30", help="예측 끝 날짜")
     ap.add_argument("--predict-only", action="store_true", help="학습 없이 model.txt로 예측만")
     return ap.parse_args()
+
+
+ARGS = get_args()
+
+CACHE_DIR = EXP_DIR / "cache"
+TRAINED_DIR = EXP_DIR / "models" / "trained"
+ERA5_VARS = ["tos", "tas", "rlds", "rsds", "uas", "vas"]
+TRAIN = (dt.date(1988, 1, 14), dt.date(2015, 12, 31))     # 5장 (train_cnn.py와 같음)
+VAL = (dt.date(2016, 1, 1), dt.date(2020, 12, 31))
+EPOCH0 = dt.date(1970, 1, 1)
+DAYS = ARGS.days                                           # 입력 날 수 (기본 3, C와 같음)
+VAL61_YEARS = [2016, 2017, 2018, 2019, 2020]
+VAL61_STEPS = 61
+MASK_P = np.array([1] * DAYS + [VAL61_STEPS - DAYS], float) / VAL61_STEPS   # 최근 m일 ERA5 지우기 m = 0 … DAYS (③)
+
+FEATURES = ([f"sic_d{d}" for d in range(DAYS)]
+            + [f"{v}_d{d}" for d in range(DAYS) for v in ERA5_VARS]
+            + [f"era5flag_d{d}" for d in range(DAYS)]
+            + ["tos_valid", "doy_sin", "doy_cos", "nb3", "nb9", "row", "col"])   # d0 = 가장 오래된 날, d2 = 오늘
 
 
 def doy_features(dates):
@@ -196,11 +206,11 @@ def build_set(cache, ks, active, per_day, rng, label):
         pick = rng.choice(len(rr), size=min(per_day, len(rr)), replace=False)
         rr, cc = rr[pick], cc[pick]
         eras = [cache.era5_day(i) for i in range(k - DAYS + 1, k + 1)]
-        m = rng.choice(4, size=len(rr), p=MASK_P)                          # 최근 m일 ERA5 지우기
+        m = rng.choice(DAYS + 1, size=len(rr), p=MASK_P)                   # 최근 m일 ERA5 지우기
         doy = cache.doy[k + 1]
         X = make_features(sics, eras, [1.0] * DAYS, cache.tos_valid, doy, rr, cc)
         base = len(sics) * 1                                                # ERA5 열 시작
-        for d in range(DAYS):                                               # d번째 날(0=가장 오래됨)은 m > 2-d 이면 지움
+        for d in range(DAYS):                                               # d번째 날(0=가장 오래됨)은 m > DAYS-1-d 이면 지움
             gone = m > (DAYS - 1 - d)
             X[gone, base + d * len(ERA5_VARS): base + (d + 1) * len(ERA5_VARS)] = 0.0
             X[gone, base + DAYS * len(ERA5_VARS) + d] = 0.0                 # "ERA5 없음"
@@ -208,8 +218,8 @@ def build_set(cache, ks, active, per_day, rng, label):
         if (n + 1) % 1000 == 0:
             print(f"  [{label}] {n + 1:,}/{len(ks):,}일 ({time.time() - t0:.0f}초)")
     X, y, m = np.concatenate(Xs), np.concatenate(ys), np.concatenate(ms)
-    print(f"[{label}] {len(ks):,}일 → {len(y):,}줄, 지운 날 수 비율 m=0..3: "
-          f"{np.bincount(m, minlength=4) / len(m)}  ({time.time() - t0:.0f}초)")
+    print(f"[{label}] {len(ks):,}일 → {len(y):,}줄, 지운 날 수 비율 m=0..{DAYS}: "
+          f"{np.round(np.bincount(m, minlength=DAYS + 1) / len(m), 4)}  ({time.time() - t0:.0f}초)")
     return X, y
 
 
@@ -267,7 +277,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     cache = Cache()
     active = load_active_full()
-    print(f"[칸] active_09 {int(active.sum()):,}칸 (학습·예측하는 칸)")
+    print(f"[칸] active_09 {int(active.sum()):,}칸 (학습·예측하는 칸), 입력 {DAYS}일, 특징 {len(FEATURES)}개")
 
     if not ARGS.predict_only:
         rng = np.random.default_rng(ARGS.seed)
@@ -313,6 +323,11 @@ def main():
         with open(out_dir / "val61.json", "w", encoding="utf-8") as f:
             json.dump(v61, f, ensure_ascii=False, indent=2)
     else:
+        cfg = out_dir / "config.json"
+        if cfg.exists():
+            trained_days = json.load(open(cfg, encoding="utf-8")).get("days", 3)
+            if trained_days != DAYS:
+                raise SystemExit(f"[중단] {ARGS.name}은 입력 {trained_days}일로 학습됨 → --days {trained_days}로 실행")
         model = lgb.Booster(model_file=str(out_dir / "model.txt"))
 
     base, end = parse_date(ARGS.base), parse_date(ARGS.end)
@@ -323,8 +338,6 @@ def main():
     print(f"[예측] {dates[0]} ~ {dates[-1]} ({steps}일) 저장: {p}  (전체 {(time.time() - t_all) / 60:.1f}분)")
     print("다음: python -u evaluate_predictions.py --no-show  → 곡선에 이 모델이 추가됨")
 
-
-ARGS = get_args()
 
 if __name__ == "__main__":
     main()

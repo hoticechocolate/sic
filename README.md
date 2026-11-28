@@ -548,6 +548,11 @@ C 설정 그대로, **모델 구조만 U-Net** (README 4.2 순서 3, 사용자 �
 - **대표 모델 후보: C와 ConvLSTM epoch 12** (장단점은 `results/2단계_결과보고서.md` 5.5, 사용자 결정 2026-11-28) / test 기간 확인: C가 조금 나음, 9월 하순 과소 확인 (5.6)
 - 실행: `python -u train_cnn.py --gpu 2 --days 3 --rollout 10 --doy --arch convlstm --checkpoint --name ConvLSTM3_r10_doy`
 
+#### 4.6.12 2단계: XGBoost(3일) — `XGB3` (2026-11-28)
+- `train_xgb.py`, LightGBM 3일과 같은 특징·설정, 나무만 XGBoost(잎 단위로 키움, 잎 63개) (사용자 결정 2026-11-28)
+- 실행: `nohup python -u train_xgb.py --name XGB3 > train_XGB3.log 2>&1 &` (먼저 `pip install xgboost`)
+- 결과: 나무 1,059개, 학습 111.2분. 61일 val MAE 14.74 %p / IIEE 1.428백만 km²로 LightGBM(10.01 / 0.831)보다 나쁨. 2026은 9월로 갈수록 얼음을 많게 그려 IIEE가 9/17부터 PER보다, 9/20부터 CLIM보다 큼 (2단계 보고서 6장)
+
 ---
 
 ## 5. 데이터 분할

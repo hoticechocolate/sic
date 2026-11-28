@@ -198,9 +198,7 @@ def main():
     for y in args.years:
         base = dt.date(y, 7, 31)
         preds = {}
-        for k in args.kinds:
-            if k == "OBS":
-                continue
+        for k in sorted({k.replace("_error", "") for k in args.kinds if k != "OBS"}):   # C_error는 C 예측을 씀
             p = pred_path(MODELS[k][0], base)
             if not p.exists():
                 missing.append(str(p.name)); print(f"[건너뜀] {p.name} 없음 → 먼저 예측"); continue

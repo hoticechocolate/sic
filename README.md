@@ -541,6 +541,13 @@ C 설정 그대로, **모델 구조만 U-Net** (README 4.2 순서 3, 사용자 �
 - 멈춤 100(`LGBM3_es100`)은 차이 없음 (2단계 보고서 4.6) / LightGBM 7일(`LGBM7`)도 3일과 차이 없음 (4.7) → 다음은 ConvLSTM (README 4.2 순서 5)
 - 실행: `python -u train_lgbm.py --name LGBM3` (서버, `pip install lightgbm` 먼저)
 
+#### 4.6.11 2단계: ConvLSTM(3일) — `ConvLSTM3_r10_doy` (2026-11-27 ~ 28)
+- `--arch convlstm`, 2층 × 숨은 32, 기준일 전 3일을 먼저 읽음, 나머지 C와 같음 (사용자 결정 2026-11-27). 14일은 하지 않음 (사용자 결정 2026-11-28)
+- 10일 val 손실은 모든 모델 중 최저(0.003707, epoch 30)인데, 61일 val은 epoch 12(MAE 8.42 / IIEE 0.750) 뒤로 나빠짐 → epoch 30(best.pt)은 9월에 얼음을 크게 과대, epoch 12(best61.pt)는 9월 하순에 얼음을 과소
+- `--ckpt best61 --pred-name ConvLSTM3_r10_doy_b61`로 epoch 12도 평가 (사용자 결정 2026-11-28)
+- **대표 모델 후보: C와 ConvLSTM epoch 12** (장단점은 `results/2단계_결과보고서.md` 5.5, 사용자 결정 2026-11-28) / test 기간 확인: C가 조금 나음, 9월 하순 과소 확인 (5.6)
+- 실행: `python -u train_cnn.py --gpu 2 --days 3 --rollout 10 --doy --arch convlstm --checkpoint --name ConvLSTM3_r10_doy`
+
 ---
 
 ## 5. 데이터 분할

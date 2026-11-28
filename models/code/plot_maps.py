@@ -18,7 +18,8 @@
 
 항적 (사용자 결정 2026-11-28)
     2026 PANSTAR ACRO 항적(ship_tracks.zip의 panstar_acro_2026_points_sic.csv, 격자 안 점)을
-    모든 해에 같은 월·일로 얹음 (2017 ~ 2025는 실제로 간 것이 아님)
+    항적 있는 버전은 실제로 간 2026년에만 그림, 항적 없는 버전은 모든 해 (사용자 결정 2026-11-28)
+    --no-track-only: 항적 없는 버전만 그림 (2026 항적 있는 관측·예측 지도는 시험 때 이미 그려서 다시 안 그림)
     항적 파일의 날짜 그대로: 격자 안 첫 점(8/23)부터 그날까지 지나온 길을 모두 그림 (출항 흰 실선, 복항 회색 점선),
     그날(UTC) 구간은 빨간 굵은 선 + 시작·끝 점. 8/22 이전 날은 항적 없음
 
@@ -30,12 +31,15 @@
     제목에 그날 평가 영역(6.1) MAE·IIEE·편향 (metrics.py daily_metrics, evaluate_predictions.py와 같은 계산)
 
 저장
-    ../../results/maps/<연도>/<OBS | C | C_error>/sic_<YYYYMMDD>.png   (GitHub에는 안 올림, .gitignore)
+    ../../results/maps/2026/<OBS | C | C_error>/sic_<YYYYMMDD>.png            항적 있음 (2026만)
+    ../../results/maps_notrack/<연도>/<OBS | C | C_error>/sic_<YYYYMMDD>.png  항적 없음 (같은 그림에서 항적과 제목의 항적 줄만 뺌, 사용자 결정 2026-11-28)
+    (둘 다 GitHub에는 안 올림, .gitignore)
 
 실행 (서버, 예측 파일이 먼저 있어야 함: results/predictions/<모델>_base<YYYY>0731.npz)
     cd /workspace/dlwjdwn/daily_cnn_20260901/daily_sic_cnn/models/code
     nohup python -u plot_maps.py > plot_maps.log 2>&1 &
-    일부만: python -u plot_maps.py --years 2026 --kinds OBS C C_error
+    일부만: python -u plot_maps.py --years 2026 --kinds C_error   (2026은 항적 있음·없음 둘 다)
+    항적 없는 버전만: python -u plot_maps.py --no-track-only
 """
 from __future__ import annotations
 
@@ -67,6 +71,7 @@ plt.rcParams["axes.unicode_minus"] = False
 
 MODELS = {"C": ("CNN3_r10_doy", "C (CNN 3일, epoch 28)")}
 OUT_DIR = EXP_DIR / "results" / "maps"
+OUT_DIR_NOTRACK = EXP_DIR / "results" / "maps_notrack"     # 항적 없는 같은 그림 (사용자 결정 2026-11-28)
 TRACK_YEAR = 2026
 ERR_LIM = 50                                   # 오차 지도 색 범위 ±%p
 
@@ -80,6 +85,7 @@ def get_args():
     ap.add_argument("--kinds", nargs="+", default=["OBS", "C", "C_error"],
                     choices=["OBS", "C", "C_error"])
     ap.add_argument("--dpi", type=int, default=150)
+    ap.add_argument("--no-track-only", action="store_true", help="항적 없는 버전(maps_notrack)만 그림")
     return ap.parse_args()
 
 
@@ -182,7 +188,7 @@ def plot_one(sic, surf, upto, today, d, title, out, dpi, err=None):
         im = draw_error(ax, err[0], err[1], surf)
         draw_track(ax, upto, today, d, error_map=True)
     cb = fig.colorbar(im, ax=ax, fraction=0.04, pad=0.02, extend="neither" if err is None else "both")
-    cb.set_label("SIC (%)" if err is None else "예측 − 관측 (%p)")
+    cb.set_label("SIC (%)" if err is None else "예측 - 관측 (%p)")   # 보통 하이픈 (나눔고딕에 − 없음)
     ax.set_title(title, fontsize=10)
     out.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out, dpi=dpi, bbox_inches="tight")
@@ -203,8 +209,10 @@ def main():
             if not p.exists():
                 missing.append(str(p.name)); print(f"[건너뜀] {p.name} 없음 → 먼저 예측"); continue
             preds[k] = load_prediction(p)
-        track_note = "항적: 2026 PANSTAR ACRO (Global Fishing Watch)" + \
-                     ("" if y == TRACK_YEAR else ", 같은 월·일에 얹음 (그해 실제 운항 아님)")
+        track_note = "항적: 2026 PANSTAR ACRO (Global Fishing Watch)"
+        versions = [(OUT_DIR_NOTRACK, False)]                                     # 항적 없음 (모든 해)
+        if y == TRACK_YEAR and not args.no_track_only:
+            versions.append((OUT_DIR, True))                                      # 항적 있음 (2026만)
         for i in range(61):
             d = base + dt.timedelta(days=i + 1)
             obs_ok = has_sic(d)
@@ -236,21 +244,24 @@ def main():
                         e = np.where(ok, (sic - obs) * 100, np.nan)
                         err = (e, ok & (sic == 0) & (obs == 0))
                         m = daily_metrics(sic, obs, region)
-                        head = (f"오차 = {MODELS[mk][1]} 예측 − 관측, {d}  (예측 {i + 1}일째)\n"
+                        head = (f"오차 = {MODELS[mk][1]} 예측 - 관측, {d}  (예측 {i + 1}일째)\n"
                                 f"평가 영역 MAE {m['mae_pct']:.1f}%p · IIEE {m['iiee_km2'] / 1e6:.3f}백만 km² · "
                                 f"편향 {m['bias_pct']:+.1f}%p")
-                if err is None:
-                    sie = np.nansum(sic >= ICE) * CELL_KM2 / 1e6
-                    title = (f"{head}\nSIE {sie:.2f}백만 km²  ·  {track_note}\n"
-                             f"노란선: 15% 빙연 · 빨강 사각: polar hole · 회색: 육지")
-                else:
-                    title = (f"{head}\n{track_note}\n"
-                             f"빨강: 예측이 많음 · 파랑: 예측이 적음 · 남색: 둘 다 얼음 없음 · 검정 사각: polar hole · 회색: 육지")
-                plot_one(sic, surf, upto, today, d, title, OUT_DIR / str(y) / k / f"sic_{d:%Y%m%d}.png",
-                         args.dpi, err=err)
-                n_done += 1
+                for out_root, with_track in versions:
+                    tr_up, tr_day = (upto, today) if with_track else ([], [])
+                    note = f"  ·  {track_note}" if with_track else ""
+                    if err is None:
+                        sie = np.nansum(sic >= ICE) * CELL_KM2 / 1e6
+                        title = (f"{head}\nSIE {sie:.2f}백만 km²{note}\n"
+                                 f"노란선: 15% 빙연 · 빨강 사각: polar hole · 회색: 육지")
+                    else:
+                        title = (f"{head}\n" + (f"{track_note}\n" if note else "") +
+                                 f"빨강: 예측이 많음 · 파랑: 예측이 적음 · 남색: 둘 다 얼음 없음 · 검정 사각: polar hole · 회색: 육지")
+                    plot_one(sic, surf, tr_up, tr_day, d, title, out_root / str(y) / k / f"sic_{d:%Y%m%d}.png",
+                             args.dpi, err=err)
+                    n_done += 1
         print(f"[{y}] 끝 (누적 {n_done}장, {(time.time() - t0) / 60:.1f}분)")
-    print(f"[끝] {n_done}장 저장: {OUT_DIR}  ({(time.time() - t0) / 60:.1f}분)")
+    print(f"[끝] {n_done}장 저장: {OUT_DIR}, {OUT_DIR_NOTRACK}  ({(time.time() - t0) / 60:.1f}분)")
     if missing:
         print(f"[빠진 것] {len(missing)}개: " + ", ".join(missing[:20]))
 

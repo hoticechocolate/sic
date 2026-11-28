@@ -37,6 +37,7 @@ ERA5 평년값 D (사용자 결정 2026-11-20): --era5-clim
     epoch마다 val 해 2016–2020 각 7/31에서 61일 이어서 예측 → 평가 영역의 MAE·IIEE를 61일·5개 해 평균
     history.csv에 val61_mae_pct, val61_iiee_km2 추가, 해별 값은 val61_years.csv, 그림 val61.png
     61일 MAE 최저 모델은 best61.pt로 따로 저장 (기록용). 예측에는 지금처럼 best.pt(10일 val 손실 최저)를 씀
+    --ckpt best61 --pred-name <다른 이름>: best61.pt로 예측해서 따로 저장 (사용자 결정 2026-11-28, ConvLSTM 비교용)
 
 U-Net (2단계, 사용자 결정 2026-11-21): --arch unet
     C 설정 그대로, 모델 구조만 U-Net. 4단계(해상도 4개 = 3번 줄임), 시작 채널 --unet-ch (단계마다 2배)
@@ -99,6 +100,10 @@ def parse_args():
     ap.add_argument("--base", default="2026-07-31", help="예측 기준일")
     ap.add_argument("--end", default="2026-09-30", help="예측 끝 날짜")
     ap.add_argument("--predict-only", action="store_true", help="학습 없이 best.pt로 예측만")
+    ap.add_argument("--ckpt", choices=["best", "best61", "last"], default="best",
+                    help="예측에 쓸 저장 모델: best(10일 val 최저, 기본), best61(61일 MAE 최저), last(마지막)")
+    ap.add_argument("--pred-name", default=None,
+                    help="예측 파일에 붙일 이름 (기본: --name). 예) --ckpt best61 --pred-name ConvLSTM3_r10_doy_b61")
     return ap.parse_args()
 
 
@@ -485,7 +490,7 @@ def forecast(model, cache, args, device, tos_valid, clim_t=None):
     steps = (end - base).days
     preds = predict_from(model, cache, args, device, tos_valid, base, steps, clim_t)
     dates = [base + dt.timedelta(days=i + 1) for i in range(steps)]
-    p = save_prediction(args.name, base, dates, preds)
+    p = save_prediction(args.pred_name or args.name, base, dates, preds)
     print(f"[예측] {dates[0]} ~ {dates[-1]} ({steps}일) 저장: {p}")
 
 
@@ -619,7 +624,11 @@ def main():
         print(f"[학습 끝] val 최저 {best:.6f} (epoch {min(hist, key=lambda h: h['val_loss'])['epoch']})"
               f" | 61일 MAE 최저 {b61['val61_mae_pct']:.2f}%p (epoch {b61['epoch']})")
 
-    model.load_state_dict(torch.load(out_dir / "best.pt", map_location=device))
+    ck = out_dir / f"{args.ckpt}.pt"
+    if not ck.exists():
+        raise SystemExit(f"[중단] {ck} 없음")
+    model.load_state_dict(torch.load(ck, map_location=device))
+    print(f"[예측 모델] {ck.name}" + (f" → 예측 이름 {args.pred_name}" if args.pred_name else ""))
     forecast(model, cache, args, device, tos_valid, clim_t)
     print("다음: python -u evaluate_predictions.py --no-show  → 곡선에 이 모델이 추가됨")
 

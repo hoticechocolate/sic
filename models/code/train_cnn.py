@@ -70,6 +70,12 @@ ConvLSTM (2단계, README 4.2 순서 5, 사용자 결정 2026-11-27): --arch con
     읽기: 입력 첫날 … 마지막 날을 차례로 넣음 (마지막 날을 넣은 뒤 나온 값이 첫 예측), 그 뒤로는 예측을 다시 넣음 (ERA5 = 0, "없음")
     이어 보기 10일 동안 기억도 계속 이어짐. --era5-clim은 쓰지 않음
     python -u train_cnn.py --gpu 2 --days 3 --rollout 10 --doy --arch convlstm --checkpoint --name ConvLSTM3_r10_doy
+
+ConvGRU (2단계, README 4.2 순서 6, 사용자 결정 2026-11-28): --arch convgru
+    ConvLSTM과 같은 방식(하루씩 읽기, 이어 보기, 입력 11장, 2층 × 숨은 32, Dropout 위치)에 기억 구조만 GRU
+    기억 h 하나, 문 2개: 갱신 z·리셋 r = σ(Conv3×3([입력, h])), 새 내용 n = tanh(Conv3×3([입력, r·h])), h = (1−z)·n + z·h
+    층 수·숨은 채널은 --lstm-layers, --lstm-hidden을 같이 씀. 파라미터 92,673개 (ConvLSTM 123,553개)
+    python -u train_cnn.py --gpu 2 --days 3 --rollout 10 --doy --arch convgru --checkpoint --name ConvGRU3_r10_doy
 """
 from __future__ import annotations
 
@@ -85,9 +91,10 @@ def parse_args():
     ap.add_argument("--gpu", default="2", help="쓸 GPU 번호 (nvidia-smi 기준, C8)")
     ap.add_argument("--seed", type=int, default=42)                       # C9
     ap.add_argument("--days", type=int, default=3)                        # 4.2
-    ap.add_argument("--arch", choices=["cnn", "unet", "convlstm"], default="cnn", help="모델 구조 (unet·convlstm: 2단계)")
-    ap.add_argument("--lstm-hidden", type=int, default=32, help="ConvLSTM 숨은 채널 수")
-    ap.add_argument("--lstm-layers", type=int, default=2, help="ConvLSTM 층 수")
+    ap.add_argument("--arch", choices=["cnn", "unet", "convlstm", "convgru"], default="cnn",
+                    help="모델 구조 (unet·convlstm·convgru: 2단계)")
+    ap.add_argument("--lstm-hidden", type=int, default=32, help="ConvLSTM·ConvGRU 숨은 채널 수")
+    ap.add_argument("--lstm-layers", type=int, default=2, help="ConvLSTM·ConvGRU 층 수")
     ap.add_argument("--unet-ch", type=int, default=16, help="U-Net 시작 채널 (단계마다 2배)")
     ap.add_argument("--unet-levels", type=int, default=4, help="U-Net 단계 수 (해상도 개수)")
     ap.add_argument("--layers", type=int, default=3)                      # B1
@@ -351,8 +358,36 @@ class ConvLSTMNet(nn.Module):
         return (self.head(inp)[:, 0], *new)
 
 
+class ConvGRUNet(nn.Module):
+    """ConvGRU (2단계). step(하루 입력, h1, h2, …) → (변화량 (B,H,W), 새 h1, h2, …) — ConvLSTMNet과 같은 사용법
+    층마다 Conv3×3([입력, h]) → 문 2개(z 갱신, r 리셋), Conv3×3([입력, r·h]) → 새 내용 n, h = (1−z)·n + z·h.
+    층 사이·출력 앞에만 Dropout2d (기억 h 자체에는 안 씀)."""
+    def __init__(self, in_ch, hidden, layers, dropout):
+        super().__init__()
+        self.hidden = hidden
+        ins = [(in_ch if l == 0 else hidden) + hidden for l in range(layers)]
+        self.gates = nn.ModuleList(nn.Conv2d(c, 2 * hidden, 3, padding=1) for c in ins)
+        self.cands = nn.ModuleList(nn.Conv2d(c, hidden, 3, padding=1) for c in ins)
+        self.drop = nn.Dropout2d(dropout) if dropout > 0 else nn.Identity()
+        self.head = nn.Conv2d(hidden, 1, 1)
+
+    def init_state(self, B, H, W, device):
+        return [torch.zeros(B, self.hidden, H, W, device=device) for _ in range(len(self.gates))]
+
+    def step(self, x, *state):
+        new, inp = [], x
+        for l, (gate, cand) in enumerate(zip(self.gates, self.cands)):
+            h = state[l]
+            z, r = torch.chunk(torch.sigmoid(gate(torch.cat([inp, h], dim=1))), 2, dim=1)
+            n = torch.tanh(cand(torch.cat([inp, r * h], dim=1)))
+            h = (1 - z) * n + z * h
+            new.append(h)
+            inp = self.drop(h)
+        return (self.head(inp)[:, 0], *new)
+
+
 def rollout_lstm(model, x, sea, steps, tos_valid, target, doy=None, ckpt=False):
-    """ConvLSTM 이어서 예측. x(B,days,8,H,W)를 하루씩 읽고(마지막 날을 읽은 뒤 나온 값이 첫 예측),
+    """ConvLSTM·ConvGRU 이어서 예측. x(B,days,8,H,W)를 하루씩 읽고(마지막 날을 읽은 뒤 나온 값이 첫 예측),
     그 뒤 steps−1일은 예측을 다시 넣음 (ERA5 = 0, "없음"). doy: (B, days−1+steps, 2) 넣는 날마다 '다음 날'의 sin·cos.
     반환: 자르기 전 예측 steps개 (rollout()과 같은 모양)"""
     B, D = x.shape[:2]
@@ -442,7 +477,7 @@ def run_epoch(model, cache, ks, args, device, tos_valid, opt=None, clim_t=None):
             kb = ks[i:i + args.batch]
             x, sea, y = cache.batch(kb, args.days, args.rollout, device)
             outs = np.asarray(kb)[:, None] + np.arange(1, args.rollout + 1)[None]   # 예측할 날 t+1 … t+rollout
-            if args.arch == "convlstm":                                    # 넣는 날마다 '다음 날' 날짜
+            if args.arch in ("convlstm", "convgru"):                       # 넣는 날마다 '다음 날' 날짜
                 nxts = np.asarray(kb)[:, None] + np.arange(-args.days + 2, args.rollout + 1)[None]
                 doy = torch.from_numpy(cache.doy[nxts]).to(device) if args.doy else None
                 raws = rollout_lstm(model, x, sea, args.rollout, tos_valid, args.target, doy,
@@ -482,7 +517,7 @@ def predict_from(model, cache, args, device, tos_valid, base, steps, clim_t=None
     clim = None
     if clim_t is not None:                                                 # 예측한 날마다 그 날짜의 평년값 (D)
         clim = (clim_t, torch.tensor([[clim_slot(d) for d in fut]], device=device))
-    if args.arch == "convlstm":
+    if args.arch in ("convlstm", "convgru"):
         nxt_days = [base + dt.timedelta(days=j - args.days + 2) for j in range(args.days - 1 + steps)]
         doy_l = torch.from_numpy(doy_features(nxt_days)).to(device)[None] if args.doy else None
         raws = rollout_lstm(model, x, sea, steps, tos_valid, args.target, doy_l)
@@ -560,12 +595,13 @@ def main():
     tos_valid = torch.from_numpy(cache.tos_valid).to(device)[None, None]  # (1,1,H,W)
     clim_t = torch.from_numpy(cache.clim).to(device) if cache.clim is not None else None   # GPU에 16비트, 약 0.6 GB (D)
     in_ch = args.days * PER_DAY + 1 + (2 if args.doy else 0)
-    if args.arch == "convlstm":
+    if args.arch in ("convlstm", "convgru"):
         if args.era5_clim:
-            raise SystemExit("[중단] --arch convlstm은 --era5-clim을 쓰지 않음")
+            raise SystemExit(f"[중단] --arch {args.arch}은 --era5-clim을 쓰지 않음")
         in_ch = PER_DAY + 1 + (2 if args.doy else 0)                      # 하루 입력 (11장)
-        model = ConvLSTMNet(in_ch, args.lstm_hidden, args.lstm_layers, args.dropout).to(device)
-        desc = f"ConvLSTM {args.lstm_layers}층 × 숨은 {args.lstm_hidden}, 먼저 읽는 날 {args.days}일"
+        Net, nm = (ConvLSTMNet, "ConvLSTM") if args.arch == "convlstm" else (ConvGRUNet, "ConvGRU")
+        model = Net(in_ch, args.lstm_hidden, args.lstm_layers, args.dropout).to(device)
+        desc = f"{nm} {args.lstm_layers}층 × 숨은 {args.lstm_hidden}, 먼저 읽는 날 {args.days}일"
     elif args.arch == "unet":
         div = 2 ** (args.unet_levels - 1)
         if NY % div or NX % div:

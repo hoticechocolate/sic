@@ -339,8 +339,8 @@
 | epoch | 30 |
 | 조기 종료 | 쓰지 않음, 30 epoch 끝까지 |
 | 과적합 디버그 | epoch마다 train/val loss 기록, val 5번 연속 상승 시 경고, loss 곡선 저장 |
-| 저장 모델 | 마지막 epoch + val loss 최저, 둘 다. **+ 61일 val MAE 최저(`best61.pt`, 기록용)** — 예측에는 val loss 최저(`best.pt`)를 씀 |
-| 61일 val 오차 (2026-11-21 추가) | epoch마다 val 해 2016–2020 각 7/31에서 **61일 이어서 예측** → 평가 영역(6.1)의 MAE·IIEE를 61일·5개 해 평균해 기록 (`history.csv`, `val61_years.csv`, `val61.png`). 이유: 10일 val 손실이 61일 성능과 두 번 반대로 나옴(1단계 D, 2단계 CNN7). 지금은 기록만 하고 모델 선택 기준은 그대로 (사용자 결정 2026-11-21) |
+| 저장 모델 | 마지막 epoch, val loss 최저(`best.pt`), 61일 val MAE 최저(`best61.pt`), **61일 val IIEE 최저(`best61_iiee.pt`)**, epoch마다(`epochs/epNN.pt`). **2026-11-28부터 10일 val 손실과 61일 IIEE 두 기준으로 각각 고름** (사용자 결정): 학습 끝의 2026 예측은 `best.pt`(이전 모델과 같은 기준), IIEE 쪽은 `--predict-only --ckpt best61_iiee --pred-name <이름>_iiee`로 따로 예측 |
+| 61일 val 오차 (2026-11-21 추가) | epoch마다 val 해 2016–2020 각 7/31에서 **61일 이어서 예측** → 평가 영역(6.1)의 MAE·IIEE를 61일·5개 해 평균해 기록 (`history.csv`, `val61_years.csv`, `val61.png`). 이유: 10일 val 손실이 61일 성능과 반대로 나온 경우가 있었음(1단계 D, 2단계 CNN7, ConvLSTM). 61일 IIEE는 val 해로 고르기 때문에 val 해 평가는 좋게 나오는 쪽으로 치우침 → 공정한 비교는 2026·test로 함. **이미 돌린 C·U-Net 3종(Dropout 0.1, Dropout 0.2, ch8)은 그 epoch 모델 파일이 없어서, 설계한 모델을 다 돌린 뒤 다시 학습해 IIEE 기준으로도 평가** (사용자 결정 2026-11-28) |
 | 장비 | 부트캠프 GPU 서버 (GPU 번호는 4.6 C8) |
 | 나머지 설정 | 4.6 |
 

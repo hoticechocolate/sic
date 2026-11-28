@@ -39,6 +39,13 @@ ERA5 평년값 D (사용자 결정 2026-11-20): --era5-clim
     61일 MAE 최저 모델은 best61.pt로 따로 저장 (기록용). 예측에는 지금처럼 best.pt(10일 val 손실 최저)를 씀
     --ckpt best61 --pred-name <다른 이름>: best61.pt로 예측해서 따로 저장 (사용자 결정 2026-11-28, ConvLSTM 비교용)
 
+10일 val 손실과 61일 IIEE 두 기준으로 각각 고름 (사용자 결정 2026-11-28, README 4.5)
+    best.pt = 10일 val 손실 최저 → 학습 끝의 2026 예측에 씀 (지금까지와 같음, 이전 모델과 비교용)
+    best61_iiee.pt = 61일 IIEE 최저 → 학습 뒤 따로 예측: --predict-only --ckpt best61_iiee --pred-name <이름>_iiee
+    best61.pt(61일 MAE 최저)·last.pt도 계속 저장
+    epoch마다 epochs/ep01.pt … ep30.pt 저장 → 나중에 기준을 바꿔도 다시 학습할 필요 없음. --ckpt ep12 처럼 고를 수 있음
+    주의: best61_iiee는 val 해(2016–2020)로 고름 → val 해 평가는 좋게 보이는 쪽으로 치우침, 공정한 비교는 2026·test
+
 U-Net (2단계, 사용자 결정 2026-11-21): --arch unet
     C 설정 그대로, 모델 구조만 U-Net. 4단계(해상도 4개 = 3번 줄임), 시작 채널 --unet-ch (단계마다 2배)
     단계마다 [Conv 3×3 → ReLU → Dropout2d] × 2, 배치 정규화 없음 (C와 같음)
@@ -100,8 +107,9 @@ def parse_args():
     ap.add_argument("--base", default="2026-07-31", help="예측 기준일")
     ap.add_argument("--end", default="2026-09-30", help="예측 끝 날짜")
     ap.add_argument("--predict-only", action="store_true", help="학습 없이 best.pt로 예측만")
-    ap.add_argument("--ckpt", choices=["best", "best61", "last"], default="best",
-                    help="예측에 쓸 저장 모델: best(10일 val 최저, 기본), best61(61일 MAE 최저), last(마지막)")
+    ap.add_argument("--ckpt", default="best",
+                    help="예측에 쓸 저장 모델: best(10일 val 최저, 기본), best61_iiee(61일 IIEE 최저), "
+                         "best61(61일 MAE 최저), last(마지막), epNN(그 epoch, 예: ep12)")
     ap.add_argument("--pred-name", default=None,
                     help="예측 파일에 붙일 이름 (기본: --name). 예) --ckpt best61 --pred-name ConvLSTM3_r10_doy_b61")
     return ap.parse_args()
@@ -582,7 +590,8 @@ def main():
                       f, ensure_ascii=False, indent=2)
         opt = torch.optim.Adam(model.parameters(), lr=args.lr)
         sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, mode="min", factor=0.5, patience=3)   # C4
-        hist, best, rising, best61 = [], float("inf"), 0, float("inf")
+        hist, best, rising, best61, best61i = [], float("inf"), 0, float("inf"), float("inf")
+        (out_dir / "epochs").mkdir(exist_ok=True)
         years_rows = []
         for ep in range(1, args.epochs + 1):
             t0 = time.time()
@@ -604,6 +613,11 @@ def main():
                 best61 = v61_mae
                 torch.save(model.state_dict(), out_dir / "best61.pt")
                 mark += "  ← 61일 MAE 최저, best61.pt 저장"
+            if v61_iiee < best61i:
+                best61i = v61_iiee
+                torch.save(model.state_dict(), out_dir / "best61_iiee.pt")
+                mark += "  ← 61일 IIEE 최저, best61_iiee.pt 저장"
+            torch.save(model.state_dict(), out_dir / "epochs" / f"ep{ep:02d}.pt")
             print(f"epoch {ep:2d}/{args.epochs} | train {trl:.6f} | val {val:.6f} | "
                   f"61일 MAE {v61_mae:.2f}%p IIEE {v61_iiee / 1e6:.3f}백만km² | lr {lr:.2e} | {hist[-1]['sec']:.0f}초{mark}")
             if rising >= 5:
@@ -621,10 +635,12 @@ def main():
             plot_history(hist, out_dir / "loss.png")
             plot_val61(hist, out_dir / "val61.png")
         b61 = min(hist, key=lambda h: h["val61_mae_pct"])
+        b61i = min(hist, key=lambda h: h["val61_iiee_km2"])
         print(f"[학습 끝] val 최저 {best:.6f} (epoch {min(hist, key=lambda h: h['val_loss'])['epoch']})"
-              f" | 61일 MAE 최저 {b61['val61_mae_pct']:.2f}%p (epoch {b61['epoch']})")
+              f" | 61일 MAE 최저 {b61['val61_mae_pct']:.2f}%p (epoch {b61['epoch']})"
+              f" | 61일 IIEE 최저 {b61i['val61_iiee_km2'] / 1e6:.3f}백만km² (epoch {b61i['epoch']})")
 
-    ck = out_dir / f"{args.ckpt}.pt"
+    ck = out_dir / "epochs" / f"{args.ckpt}.pt" if args.ckpt.startswith("ep") else out_dir / f"{args.ckpt}.pt"
     if not ck.exists():
         raise SystemExit(f"[중단] {ck} 없음")
     model.load_state_dict(torch.load(ck, map_location=device))

@@ -41,6 +41,7 @@ models/trained/*
 !models/trained/README.md
 results/predictions/*
 !results/predictions/README.md
+results/maps/
 *.pt
 *.pth
 *.ckpt

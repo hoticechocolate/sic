@@ -76,6 +76,13 @@ ConvGRU (2단계, README 4.2 순서 6, 사용자 결정 2026-11-28): --arch conv
     기억 h 하나, 문 2개: 갱신 z·리셋 r = σ(Conv3×3([입력, h])), 새 내용 n = tanh(Conv3×3([입력, r·h])), h = (1−z)·n + z·h
     층 수·숨은 채널은 --lstm-layers, --lstm-hidden을 같이 씀. 파라미터 92,673개 (ConvLSTM 123,553개)
     python -u train_cnn.py --gpu 2 --days 3 --rollout 10 --doy --arch convgru --checkpoint --name ConvGRU3_r10_doy
+
+3D CNN (2단계, README 4.2 순서 6, 사용자 결정 2026-11-30): --arch cnn3d
+    C와 같은 크기(--layers 3 × --channels 48, ReLU, Dropout 0.1)에서 합성곱만 3×3 → 3(날짜)×3×3
+    입력을 (하루 11장 × 날짜 3) 덩어리로 봄: 하루 8장 + 날짜와 상관없는 3장(tos 있음, 예측할 날 sin·cos)을 날마다 똑같이 붙임
+    마지막에 날짜 축 전체를 합치는 합성곱(커널 = 날 수, 날마다 다른 가중치) → ReLU → Dropout → 1×1 → 변화량 (사용자 결정: 다)
+    이어서 예측(rollout)은 C와 같음 (모델 안에서 입력 모양만 바꿈). 파라미터 145,825개 (C 53,329개)
+    python -u train_cnn.py --gpu 2 --rollout 10 --doy --arch cnn3d --checkpoint --name CNN3D3_r10_doy
 """
 from __future__ import annotations
 
@@ -91,8 +98,8 @@ def parse_args():
     ap.add_argument("--gpu", default="2", help="쓸 GPU 번호 (nvidia-smi 기준, C8)")
     ap.add_argument("--seed", type=int, default=42)                       # C9
     ap.add_argument("--days", type=int, default=3)                        # 4.2
-    ap.add_argument("--arch", choices=["cnn", "unet", "convlstm", "convgru"], default="cnn",
-                    help="모델 구조 (unet·convlstm·convgru: 2단계)")
+    ap.add_argument("--arch", choices=["cnn", "unet", "convlstm", "convgru", "cnn3d"], default="cnn",
+                    help="모델 구조 (unet·convlstm·convgru·cnn3d: 2단계)")
     ap.add_argument("--lstm-hidden", type=int, default=32, help="ConvLSTM·ConvGRU 숨은 채널 수")
     ap.add_argument("--lstm-layers", type=int, default=2, help="ConvLSTM·ConvGRU 층 수")
     ap.add_argument("--unet-ch", type=int, default=16, help="U-Net 시작 채널 (단계마다 2배)")
@@ -284,6 +291,35 @@ class SimpleCNN(nn.Module):
 
     def forward(self, x):
         return self.net(x)[:, 0]
+
+
+class CNN3D(nn.Module):
+    """3D CNN (2단계). 입력은 C와 같은 (B, days*8 + extra, H, W) → 안에서 (B, 8+extra, days, H, W)로 바꿈.
+    extra(tos 있음, sin·cos)는 날짜와 상관없어서 날마다 똑같이 붙임.
+    [Conv3d 3×3×3 → ReLU → Dropout3d] × layers → 날짜 축 합치기 Conv3d (days×1×1) → ReLU → Dropout2d → Conv2d 1×1"""
+    def __init__(self, days, per_day, extra, ch, layers, act, dropout):
+        super().__init__()
+        acts = dict(relu=nn.ReLU, leakyrelu=lambda: nn.LeakyReLU(0.01), gelu=nn.GELU)
+        self.days, self.per_day = days, per_day
+        blocks, c = [], per_day + extra
+        for _ in range(layers):
+            blocks.append(nn.Conv3d(c, ch, 3, padding=1))
+            blocks.append(acts[act]())
+            if dropout > 0:
+                blocks.append(nn.Dropout3d(dropout))
+            c = ch
+        self.net = nn.Sequential(*blocks)
+        self.merge = nn.Conv3d(ch, ch, (days, 1, 1))                    # 날짜 축 전체 → 1, 날마다 다른 가중치
+        self.post = nn.Sequential(acts[act](), nn.Dropout2d(dropout) if dropout > 0 else nn.Identity())
+        self.out = nn.Conv2d(ch, 1, 1)
+
+    def forward(self, x):
+        B, _, H, W = x.shape
+        n = self.days * self.per_day
+        d = x[:, :n].reshape(B, self.days, self.per_day, H, W).transpose(1, 2)      # (B, 8, days, H, W)
+        e = x[:, n:, None].expand(-1, -1, self.days, -1, -1)                        # (B, extra, days, H, W)
+        h = self.merge(self.net(torch.cat([d, e], dim=1)))[:, :, 0]                 # (B, ch, H, W)
+        return self.out(self.post(h))[:, 0]
 
 
 class UNet(nn.Module):
@@ -602,6 +638,12 @@ def main():
         Net, nm = (ConvLSTMNet, "ConvLSTM") if args.arch == "convlstm" else (ConvGRUNet, "ConvGRU")
         model = Net(in_ch, args.lstm_hidden, args.lstm_layers, args.dropout).to(device)
         desc = f"{nm} {args.lstm_layers}층 × 숨은 {args.lstm_hidden}, 먼저 읽는 날 {args.days}일"
+    elif args.arch == "cnn3d":
+        if args.era5_clim or args.batchnorm:
+            raise SystemExit("[중단] --arch cnn3d는 --era5-clim·--batchnorm을 쓰지 않음")
+        model = CNN3D(args.days, PER_DAY, 1 + (2 if args.doy else 0), args.channels, args.layers,
+                      args.act, args.dropout).to(device)
+        desc = f"3D CNN 은닉 {args.layers}층 × {args.channels} (커널 3×3×3), 날짜 {args.days}일 → 날짜 축 합성곱"
     elif args.arch == "unet":
         div = 2 ** (args.unet_levels - 1)
         if NY % div or NX % div:

@@ -558,6 +558,12 @@ C 설정 그대로, **모델 구조만 U-Net** (README 4.2 순서 3, 사용자 �
 - 실행: `python -u train_cnn.py --gpu 2 --days 3 --rollout 10 --doy --arch convgru --checkpoint --name ConvGRU3_r10_doy`
 - 결과: 61일 val 최저 IIEE 0.872 (epoch 8) / MAE 9.78 (epoch 18)로 ConvLSTM·C보다 나쁨. epoch마다 61일 오차가 크게 흔들리고 과대·과소가 뒤바뀜. 2026에서 C를 넘는 epoch 없음 (2단계 보고서 7장)
 
+#### 4.6.14 2단계: 3D CNN(3일) — `CNN3D3_r10_doy` (2026-11-30 ~ 12-02)
+- `--arch cnn3d`, C와 같은 크기(3층 × 48)에서 합성곱만 3(날짜)×3×3, 마지막에 날짜 축 합성곱으로 합침 (사용자 결정 2026-11-30)
+- 실행: `python -u train_cnn.py --gpu 2 --rollout 10 --doy --arch cnn3d --checkpoint --name CNN3D3_r10_doy` (30 epoch 약 25시간)
+- 결과: 61일 val 최저 IIEE 0.769 (epoch 14) / MAE 8.55 (epoch 20). epoch 20은 2026·test 모두 C와 거의 같거나 9월 초까지 조금 나음
+- **대표 모델은 C 그대로, 3D CNN epoch 20을 후보로 둠** (사용자 결정 2026-12-02, 2단계 보고서 8장)
+
 ---
 
 ## 5. 데이터 분할

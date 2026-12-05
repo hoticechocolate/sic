@@ -340,7 +340,7 @@
 | 조기 종료 | 쓰지 않음, 30 epoch 끝까지 |
 | 과적합 디버그 | epoch마다 train/val loss 기록, val 5번 연속 상승 시 경고, loss 곡선 저장 |
 | 저장 모델 | 마지막 epoch, val loss 최저(`best.pt`), 61일 val MAE 최저(`best61.pt`), **61일 val IIEE 최저(`best61_iiee.pt`)**, epoch마다(`epochs/epNN.pt`). **2026-11-28부터 10일 val 손실과 61일 IIEE 두 기준으로 각각 고름** (사용자 결정): 학습 끝의 2026 예측은 `best.pt`(이전 모델과 같은 기준), IIEE 쪽은 `--predict-only --ckpt best61_iiee --pred-name <이름>_iiee`로 따로 예측 |
-| 61일 val 오차 (2026-11-21 추가) | epoch마다 val 해 2016–2020 각 7/31에서 **61일 이어서 예측** → 평가 영역(6.1)의 MAE·IIEE를 61일·5개 해 평균해 기록 (`history.csv`, `val61_years.csv`, `val61.png`). 이유: 10일 val 손실이 61일 성능과 반대로 나온 경우가 있었음(1단계 D, 2단계 CNN7, ConvLSTM). 61일 IIEE는 val 해로 고르기 때문에 val 해 평가는 좋게 나오는 쪽으로 치우침 → 공정한 비교는 2026·test로 함. **이미 돌린 C·U-Net 3종(Dropout 0.1, Dropout 0.2, ch8)은 그 epoch 모델 파일이 없어서, 설계한 모델을 다 돌린 뒤 다시 학습해 IIEE 기준으로도 평가** (사용자 결정 2026-11-28) |
+| 61일 val 오차 (2026-11-21 추가) | epoch마다 val 해 2016–2020 각 7/31에서 **61일 이어서 예측** → 평가 영역(6.1)의 MAE·IIEE를 61일·5개 해 평균해 기록 (`history.csv`, `val61_years.csv`, `val61.png`). 이유: 10일 val 손실이 61일 성능과 반대로 나온 경우가 있었음(1단계 D, 2단계 CNN7, ConvLSTM). 61일 IIEE는 val 해로 고르기 때문에 val 해 평가는 좋게 나오는 쪽으로 치우침 → 공정한 비교는 2026·test로 함. **이미 돌린 C·U-Net 3종(Dropout 0.1, Dropout 0.2, ch8)은 그 epoch 모델 파일이 없어서, 설계한 모델을 다 돌린 뒤 다시 학습해 IIEE 기준으로도 평가** (사용자 결정 2026-11-28) → 다시 학습 끝남 (2026-12-04): C는 같게 재현, U-Net은 결과 다름 (4.6.16) |
 | 장비 | 부트캠프 GPU 서버 (GPU 번호는 4.6 C8) |
 | 나머지 설정 | 4.6 |
 
@@ -563,11 +563,21 @@ C 설정 그대로, **모델 구조만 U-Net** (README 4.2 순서 3, 사용자 �
 - 실행: `python -u train_cnn.py --gpu 2 --rollout 10 --doy --arch cnn3d --checkpoint --name CNN3D3_r10_doy` (30 epoch 약 25시간)
 - 결과: 61일 val 최저 IIEE 0.769 (epoch 14) / MAE 8.55 (epoch 20). epoch 20은 2026·test 모두 C와 거의 같거나 9월 초까지 조금 나음
 - **대표 모델은 C 그대로, 3D CNN epoch 20을 후보로 둠** (사용자 결정 2026-12-02, 2단계 보고서 8장)
+- → **최종 예측 모델로 정함: 3D CNN epoch 20** (사용자 결정 2026-12-04, 2단계 보고서 9장)
 
 #### 4.6.15 2단계: Transformer — 하지 않음 (사용자 결정 2026-12-02)
 - README 4.2 순서 7("서버 GPU·시간이 허락하면 마지막에")에 따라 검토한 뒤 하지 않기로 함
 - 이유: ① 학습 자료가 Transformer에 비해 적음 (하루 간격 샘플 약 1만 개, 서로 비슷함) ② 격자가 커서 패치로 잘라야 해 빙연이 흐려질 수 있음 (IIEE에 불리) ③ GPU 2를 같이 써서 메모리가 빠듯함 ④ 시간 부담 (3일 고정 약 5 ~ 10시간, 원래 설계(B 그룹)는 15 ~ 30시간 이상) ⑤ B 그룹(ConvLSTM·ConvGRU)이 epoch마다 61일 성능이 크게 흔들림
 - 다음: 미뤄 둔 C·U-Net 3종 다시 학습 (4.5)
+
+#### 4.6.16 C·U-Net 다시 학습 (epoch마다 저장) — `_ep` (2026-12-02 ~ 04)
+- 실행: C `--checkpoint --name CNN3_r10_doy_ep`, U-Net `… --name UNet3_r10_doy_ep / UNet3_r10_doy_do2_ep / UNet3_r10_doy_c8_ep` (원래와 같은 설정)
+- 결과: C는 원래와 완전히 같음. U-Net은 계산 순서 차이로 원래와 다름 → 같은 설정 재학습의 흔들림 61일 IIEE 0.005 ~ 0.05 (2단계 보고서 10장)
+
+#### 4.6.17 2단계 정리: 최종 예측 모델 (사용자 결정 2026-12-04)
+- **최종 예측 모델: 3D CNN epoch 20** (`models/trained/CNN3D3_r10_doy/best61.pt`)
+- 고른 방법: ① 학습 전체 곡선(val 61일 오차 평균·흔들림)으로 모델 비교 → 3D CNN이 조금 낫고 덜 흔들림. ② 그 모델 안에서 val 기준(61일 MAE 1위·IIEE 2위)으로 epoch 20. ③ test 다섯 해·2026으로 확인 (test IIEE 9/7 0.958, F1 61일 평균 0.913)
+- C(epoch 28)는 기준 모델로 남김. 차이는 작음 (IIEE 0.01 ~ 0.08, F1 0.002) (2단계 보고서 9장)
 
 ---
 

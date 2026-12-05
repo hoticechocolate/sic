@@ -69,7 +69,8 @@ else:
     print("[알림] 한글 글꼴이 없어 그림의 한글이 깨질 수 있음 (서버: apt-get install -y fonts-nanum 후 ~/.cache/matplotlib 삭제)")
 plt.rcParams["axes.unicode_minus"] = False
 
-MODELS = {"C": ("CNN3_r10_doy", "C (CNN 3일, epoch 28)")}
+MODELS = {"C": ("CNN3_r10_doy", "C (CNN 3일, epoch 28)"),
+          "CNN3D": ("CNN3D3_r10_doy_b61", "3D CNN (3일, epoch 20)")}       # 최종 예측 모델 (사용자 결정 2026-12-05)
 OUT_DIR = EXP_DIR / "results" / "maps"
 OUT_DIR_NOTRACK = EXP_DIR / "results" / "maps_notrack"     # 항적 없는 같은 그림 (사용자 결정 2026-11-28)
 TRACK_YEAR = 2026
@@ -83,7 +84,7 @@ def get_args():
     ap = argparse.ArgumentParser()
     ap.add_argument("--years", type=int, nargs="+", default=list(range(2017, 2027)))
     ap.add_argument("--kinds", nargs="+", default=["OBS", "C", "C_error"],
-                    choices=["OBS", "C", "C_error"])
+                    choices=["OBS", "C", "C_error", "CNN3D", "CNN3D_error"])
     ap.add_argument("--dpi", type=int, default=150)
     ap.add_argument("--no-track-only", action="store_true", help="항적 없는 버전(maps_notrack)만 그림")
     return ap.parse_args()
